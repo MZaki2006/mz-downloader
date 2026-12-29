@@ -1,0 +1,21 @@
+{
+  "name": "mz-downloader",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MZ Downloader - Unified media & multi-connection file downloader for Windows with Chromium extension",
+  "workspaces": [
+    "packages/*",
+    "apps/desktop"
+  ],
+  "scripts": {
+    "build:shared": "tsc -p packages/shared/tsconfig.json",
+    "build:core": "tsc -p packages/core/tsconfig.json",
+    "build:desktop": "npm --workspace=apps/desktop run build",
+    "build": "npm run build:shared && npm run build:core && npm run build:desktop",
+    "package:win": "npm run build && npm --workspace=apps/desktop run package:dir",
+    "start": "npm --workspace=apps/desktop run start"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}

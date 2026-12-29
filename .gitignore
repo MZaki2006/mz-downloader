@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+
+# Build & release outputs
+dist/
+apps/desktop/dist/
+apps/desktop/release/
+packages/*/dist/
+release-dist/
+apps/service/mz-service.exe
+
+# Bundled third-party binaries (downloaded at build time, never committed)
+tools/bin/*.exe
+tools/bin/*.dll
+
+# Runtime user data, browser profiles, caches & secrets (NEVER commit)
+data/
+test-data/
+test-data-resume/
+test-downloads/
+apps/extension/config.json
+.npmrc
+
+# Machine-local install & one-off verification scripts
+scripts/install-to-app2.ps1
+scripts/test-live-progress-proof.ps1
+scripts/test-real-youtube-proof.js
+scripts/test-smooth-and-pop.ps1
+
+# Logs & temporary/partial download files
+*.log
+*.tmp
+*.part
+*.mzpart
+*.mzmeta.json
+.DS_Store
+Thumbs.db
