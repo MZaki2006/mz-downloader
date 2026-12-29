@@ -55,21 +55,28 @@ Chrome / Edge Extension (MV3)                 On-Demand Electron + React UI
 
 ## Installation (For Windows Users)
 
-1. Go to the **[Releases](https://github.com/MZaki2006/mz-downloader/releases)** page and download **`MZ-Downloader-v1.0.1-win-x64.zip`** (and optionally verify it with the `.sha256` file).
-2. Extract the ZIP to a permanent folder (e.g., `D:\Apps\MZ Downloader` or `C:\Apps\MZ Downloader`).
-3. Double-click **`Setup-MZ-Downloader.bat`**:
-   - Generates a fresh, private local bridge token on your PC
-   - Creates Desktop and Start Menu shortcuts
-   - Registers `mz-service.exe` to start minimized in the system tray with Windows
-4. **Load the Chrome / Edge Extension:**
-   - Open `chrome://extensions` (or `edge://extensions`)
-   - Enable **Developer mode**
-   - Click **Load unpacked** and choose the **`extension`** folder inside your extracted MZ Downloader directory
-   - *(Optional, for auto-launch when even the tray service is closed)* Copy the 32-character Extension ID shown on the card and run:
-     ```bat
-     Setup-MZ-Downloader.bat -ExtensionId YOUR_32_CHAR_EXTENSION_ID
-     ```
-5. **Quit / Uninstall:** Right-click the MZ Downloader tray icon → **Quit MZ Downloader** to exit everything completely. Run `Uninstall-MZ-Downloader.ps1` to remove shortcuts, startup entry, and native host registration before deleting the folder.
+### Option 1: Windows Installer (Recommended)
+
+1. Go to the **[Releases](https://github.com/MZaki2006/mz-downloader/releases)** page and download **`MZ-Downloader-Setup-v1.0.1-win-x64.exe`** (and optionally verify it with the `.sha256` file).
+2. Double-click **`MZ-Downloader-Setup-v1.0.1-win-x64.exe`**:
+   - Because this is an unsigned open-source release, Windows SmartScreen may show an "Unknown publisher" warning — click **More info → Run anyway** to continue.
+   - Installs per-user by default (no admin rights required) and lets you pick any install folder.
+   - Automatically generates a fresh private bridge token, registers the Chrome/Edge native messaging host, enables the lightweight background tray service, and creates Start Menu & Desktop shortcuts.
+   - Installing over an existing copy preserves your settings, history, tasks, and local token.
+3. **Load the Chrome / Edge Extension:**
+   - Click **Open Extension Folder** on the final installer screen (or open the `extension` folder inside your install directory).
+   - Open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select that **`extension`** folder.
+4. **Uninstall:** Remove MZ Downloader from **Windows Settings → Apps → Installed apps** (stops the service, cleans up shortcuts/startup/native-host entries, asks whether to keep or delete app data, and never deletes your downloaded files).
+
+### Option 2: Portable ZIP (Alternative)
+
+1. Download **`MZ-Downloader-v1.0.1-win-x64.zip`** from **[Releases](https://github.com/MZaki2006/mz-downloader/releases)** and extract it to a permanent folder (e.g., `D:\Apps\MZ Downloader`).
+2. Double-click **`Setup-MZ-Downloader.bat`** to generate a fresh local token, create shortcuts, and register the tray service.
+3. Load the **`extension`** folder unpacked in `chrome://extensions` or `edge://extensions`. *(Optional, for auto-launch when even the tray service is closed)* Copy the 32-character Extension ID and run:
+   ```bat
+   Setup-MZ-Downloader.bat -ExtensionId YOUR_32_CHAR_EXTENSION_ID
+   ```
+4. To remove the portable copy, right-click the tray icon → **Quit MZ Downloader**, run `Uninstall-MZ-Downloader.ps1`, and delete the folder.
 
 ---
 
@@ -86,6 +93,7 @@ npm install
 npm run build
 powershell -ExecutionPolicy Bypass -File scripts\package-win.ps1
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
 ---
@@ -111,6 +119,6 @@ Licensed under the **GNU General Public License v3.0 (GPLv3)** — see [LICENSE]
 **MZ Downloader** هو برنامج تحميل مفتوح المصدر لنظام Windows يجمع بين **SnapTube** (تحميل الفيديوهات والصوتيات باختيار الجودة والحجم) و**IDM** (تحميل الملفات السريع متعدد الاتصالات مع الإيقاف المؤقت والاستئناف واعتراض تحميلات المتصفح واكتشاف ملفات PDF) و**متصفح مدمج بمانع إعلانات**، مع خدمة خلفية خفيفة جداً مكتوبة بلغة Go (~12–16 ميجابايت فقط في الخلفية بدون أي عمليات Electron عند إغلاق النافذة).
 
 **طريقة التثبيت:**
-1. حمّل ملف **`MZ-Downloader-v1.0.1-win-x64.zip`** من صفحة **Releases** وفك ضغطه في أي مجلد دائم.
-2. شغّل **`Setup-MZ-Downloader.bat`** لإنشاء الاختصارات وتوليد رمز حماية محلي جديد وتشغيل الخدمة في شريط المهام.
-3. لإضافة المتصفح: افتح `chrome://extensions` ← فعّل **Developer mode** ← اضغط **Load unpacked** واختر مجلد **`extension`**.
+1. **المُثبّت الرسمي لنظام Windows (مُوصى به):** حمّل ملف **`MZ-Downloader-Setup-v1.0.1-win-x64.exe`** من صفحة **Releases** وشغّله (إذا ظهر تحذير Windows SmartScreen اضغط **More info ← Run anyway**)، اختر مجلد التثبيت وأكمل الخطوات. يمكنك إزالته في أي وقت من **إعدادات Windows ← التطبيقات**.
+2. **النسخة المحمولة (بديل):** حمّل ملف **`MZ-Downloader-v1.0.1-win-x64.zip`**، فك ضغطه في أي مجلد دائم، ثم شغّل **`Setup-MZ-Downloader.bat`**.
+3. **إضافة المتصفح:** افتح `chrome://extensions` (أو `edge://extensions`) ← فعّل **Developer mode** ← اضغط **Load unpacked** واختر مجلد **`extension`** داخل مجلد التثبيت.
