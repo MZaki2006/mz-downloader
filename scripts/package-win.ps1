@@ -62,7 +62,7 @@ Copy-Item -Path (Join-Path $repoRoot "apps\desktop\assets") -Destination (Join-P
 $pkgJson = @{
     name = "mz-downloader"
     productName = "MZ Downloader"
-    version = "1.0.0"
+    version = "1.0.1"
     main = "dist/main/main.js"
 } | ConvertTo-Json -Depth 3
 [System.IO.File]::WriteAllText((Join-Path $appTarget "package.json"), $pkgJson, (New-Object System.Text.UTF8Encoding $false))

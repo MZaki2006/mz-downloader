@@ -254,44 +254,110 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
-// IDM-Style Browser Download Interception (cancels Chrome download ONLY after MZ Downloader confirms handoff!)
-chrome.downloads.onCreated.addListener(async (downloadItem) => {
-  const url = downloadItem.finalUrl || downloadItem.url;
-  if (!url || !/^https?:\/\//i.test(url)) return; // Skip blob:, data:, chrome: gracefully
-  if (url.startsWith('http://127.0.0.1')) return;
+const recentContentDispositions = new Map(); // url -> { filename, ts }
+const interceptedDownloadIds = new Set();
+
+function parseContentDispositionHeader(cd) {
+  if (!cd) return '';
+  const star = cd.match(/filename\*\s*=\s*[^'\s;]*'[^'\s;]*'([^;\r\n"]+)/i);
+  if (star && star[1]) {
+    try { return decodeURIComponent(star[1].trim()).split(/[\\/]/).pop() || ''; } catch { return star[1].trim(); }
+  }
+  const quoted = cd.match(/filename\s*=\s*"([^"\r\n]+)"/i);
+  if (quoted && quoted[1]) return quoted[1].trim().split(/[\\/]/).pop() || '';
+  const bare = cd.match(/filename\s*=\s*([^;\r\n"]+)/i);
+  if (bare && bare[1]) return bare[1].trim().split(/[\\/]/).pop() || '';
+  return '';
+}
+
+function isOpaqueIdName(name) {
+  const base = (name || '').trim().split(/[\\/]/).pop() || '';
+  if (!base || base === 'download' || base === 'file') return true;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-z0-9]{1,7})?$/i.test(base)) return true;
+  if (!/\.[a-z0-9]{1,7}$/i.test(base) && /^[0-9a-z_-]{20,}$/i.test(base)) return true;
+  return false;
+}
+
+function extractUrlFileName(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    // Check signed-URL response-content-disposition query param first (GitHub/S3/Azure)
+    for (const k of ['response-content-disposition', 'rscd', 'content-disposition']) {
+      const v = u.searchParams.get(k);
+      if (v) {
+        const cdName = parseContentDispositionHeader(v);
+        if (cdName && !isOpaqueIdName(cdName)) return cdName;
+      }
+    }
+    const seg = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || '');
+    if (seg && /\.[a-z0-9]{1,7}$/i.test(seg) && !/\.(aspx|php|jsp|html?)$/i.test(seg) && !isOpaqueIdName(seg)) {
+      return seg;
+    }
+  } catch {}
+  return '';
+}
+
+async function interceptChromeDownload(downloadItem, suggestedFilename = '') {
+  if (interceptedDownloadIds.has(downloadItem.id)) return false;
+  interceptedDownloadIds.add(downloadItem.id);
+  setTimeout(() => interceptedDownloadIds.delete(downloadItem.id), 30000);
+
+  const finalUrl = downloadItem.finalUrl || downloadItem.url;
+  const originalUrl = downloadItem.url || finalUrl;
+  if (!finalUrl || !/^https?:\/\//i.test(finalUrl)) return false;
+  if (finalUrl.startsWith('http://127.0.0.1')) return false;
 
   // Alt bypass key: if user held Alt while clicking, let Chrome download normally this once!
-  if (Date.now() < altBypassUntil) return;
+  if (Date.now() < altBypassUntil) return false;
 
   const cfg = await loadConfig();
-  if (!cfg.interceptBrowserDownloads) return;
+  if (!cfg.interceptBrowserDownloads) return false;
 
   // Check site exclusion
   let host = '';
   try {
-    host = new URL(downloadItem.referrer || url).hostname.replace(/^www\./, '').toLowerCase();
+    host = new URL(downloadItem.referrer || originalUrl).hostname.replace(/^www\./, '').toLowerCase();
   } catch {}
-  if (host && cfg.interceptExcludedSites.some((s) => host === s || host.endsWith(`.${s}`))) return;
+  if (host && cfg.interceptExcludedSites.some((s) => host === s || host.endsWith(`.${s}`))) return false;
 
   // Check minimum file size threshold
   if (cfg.interceptMinSizeKB > 0 && downloadItem.totalBytes > 0 && downloadItem.totalBytes < cfg.interceptMinSizeKB * 1024) {
-    return;
+    return false;
   }
 
-  // Check extension exclusion
-  const rawName = (downloadItem.filename ? downloadItem.filename.split(/[\\/]/).pop() : '') || '';
-  const ext = (rawName.split('.').pop() || '').toLowerCase();
-  if (ext && cfg.interceptExcludedExtensions.includes(ext)) return;
+  // 4-tier filename priority BEFORE cancelling Chrome's download:
+  // 1. Browser's suggested filename (onDeterminingFilename / DownloadItem.filename)
+  // 2. Captured Content-Disposition header
+  // 3. Original clicked URL path segment (before redirects)
+  // 4. Signed URL query param or fallback (Go service also probes Content-Disposition + magic bytes)
+  const rawSuggested = (suggestedFilename || downloadItem.filename || '').split(/[\\/]/).pop() || '';
+  const cdEntry = recentContentDispositions.get(finalUrl) || recentContentDispositions.get(originalUrl);
+  const cdName = cdEntry && Date.now() - cdEntry.ts < 30000 ? cdEntry.filename : '';
+  const origUrlName = extractUrlFileName(originalUrl);
+  const finalUrlName = extractUrlFileName(finalUrl);
+
+  let bestName = '';
+  for (const cand of [rawSuggested, cdName, origUrlName, finalUrlName]) {
+    if (cand && !isOpaqueIdName(cand)) {
+      bestName = cand;
+      break;
+    }
+  }
+  if (!bestName) bestName = rawSuggested || cdName || origUrlName || finalUrlName || '';
+
+  const ext = (bestName.split('.').pop() || '').toLowerCase();
+  if (ext && cfg.interceptExcludedExtensions.includes(ext)) return false;
 
   const ensured = await ensureDesktopAppRunning();
-  if (!ensured.connected) return; // Fail-safe: let Chrome complete the download normally!
+  if (!ensured.connected) return false; // Fail-safe: let Chrome complete the download normally!
 
-  const cookies = await getCookiesHeader(url);
+  const cookies = await getCookiesHeader(finalUrl);
   const res = await apiFetch('/intercept', {
     method: 'POST',
     body: {
-      url,
-      filename: rawName || undefined,
+      url: finalUrl,
+      originalUrl,
+      filename: bestName || undefined,
       mimeType: downloadItem.mime || undefined,
       sizeBytes: downloadItem.totalBytes > 0 ? downloadItem.totalBytes : undefined,
       referrer: downloadItem.referrer || undefined,
@@ -299,7 +365,7 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
       userAgent: navigator.userAgent,
       isPdfPrompt: downloadItem.mime === 'application/pdf' || ext === 'pdf',
     },
-    timeoutMs: 8000,
+    timeoutMs: 12000,
   });
 
   // Cancel Chrome's own download ONLY AFTER MZ Downloader confirmed acceptance!
@@ -310,7 +376,22 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
     } catch {
       // ignore
     }
+    return true;
   }
+  return false;
+}
+
+// Primary hook: onDeterminingFilename fires WITH Chrome's resolved suggested filename (from Content-Disposition + redirects)!
+chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
+  const suggested = downloadItem.filename || '';
+  interceptChromeDownload(downloadItem, suggested).then((taken) => {
+    if (!taken) {
+      try { suggest(); } catch {}
+    }
+  }).catch(() => {
+    try { suggest(); } catch {}
+  });
+  return true; // keep suggest callback alive asynchronously
 });
 
 // Track PDFs & flipbook page images per tab (including XHR/fetch/sub_frame/image!)
@@ -327,6 +408,18 @@ chrome.webRequest.onHeadersReceived.addListener(
     const ct = (ctHeader?.value || '').toLowerCase();
     const cd = (cdHeader?.value || '').toLowerCase();
     const sizeBytes = clHeader ? parseInt(clHeader.value || '0', 10) || 0 : 0;
+    if (cdHeader?.value) {
+      const parsedCdName = parseContentDispositionHeader(cdHeader.value);
+      if (parsedCdName) {
+        const now = Date.now();
+        recentContentDispositions.set(details.url, { filename: parsedCdName, ts: now });
+        if (recentContentDispositions.size > 100) {
+          for (const [k, v] of recentContentDispositions) {
+            if (now - v.ts > 60000) recentContentDispositions.delete(k);
+          }
+        }
+      }
+    }
 
     const assets = getOrCreateTabAssets(details.tabId);
 

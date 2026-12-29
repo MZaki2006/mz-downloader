@@ -16,7 +16,235 @@ var (
 	multiSpaceRe       = regexp.MustCompile(`\s+`)
 	reservedWinNamesRe = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])$`)
 	docViewerRe        = regexp.MustCompile(`(?i)(flip_?book\.aspx|flipbook|e-?book.*viewer|pdfjs|viewer\.html|login\.aspx)`)
+	uuidOrHashRe       = regexp.MustCompile(`(?i)^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24,64}|[0-9a-z_-]{20,})$`)
+	cdStarUtilRe       = regexp.MustCompile(`(?i)filename\*\s*=\s*[^'\s;]*'[^'\s;]*'([^;\r\n"]+)`)
+	cdQuotedUtilRe     = regexp.MustCompile(`(?i)filename\s*=\s*"([^"\r\n]+)"`)
+	cdBareUtilRe       = regexp.MustCompile(`(?i)filename\s*=\s*([^;\r\n"]+)`)
 )
+
+func looksLikeOpaqueFilename(name string) bool {
+	base := strings.TrimSpace(filepath.Base(name))
+	if base == "" || base == "." || base == "/" || strings.EqualFold(base, "download") || strings.EqualFold(base, "file") {
+		return true
+	}
+	ext := filepath.Ext(base)
+	if ext != "" && len(ext) <= 8 {
+		// Has a plausible extension; only opaque if stem is a bare UUID
+		stem := strings.TrimSuffix(base, ext)
+		return regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`).MatchString(stem)
+	}
+	return uuidOrHashRe.MatchString(base)
+}
+
+func hasPlausibleExtension(name string) bool {
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(strings.TrimSpace(name))), ".")
+	if len(ext) < 1 || len(ext) > 7 {
+		return false
+	}
+	for _, r := range ext {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
+			return false
+		}
+	}
+	// Reject dynamic script/page extensions as real file downloads
+	switch ext {
+	case "aspx", "php", "jsp", "cgi", "do", "action", "html", "htm":
+		return false
+	}
+	return true
+}
+
+func parseContentDispositionFilename(cd string) string {
+	if strings.TrimSpace(cd) == "" {
+		return ""
+	}
+	if m := cdStarUtilRe.FindStringSubmatch(cd); len(m) == 2 {
+		if dec, err := url.PathUnescape(strings.TrimSpace(m[1])); err == nil && dec != "" {
+			return sanitizeFilename(filepath.Base(dec), 140)
+		}
+		return sanitizeFilename(filepath.Base(m[1]), 140)
+	}
+	if m := cdQuotedUtilRe.FindStringSubmatch(cd); len(m) == 2 && strings.TrimSpace(m[1]) != "" {
+		return sanitizeFilename(filepath.Base(strings.TrimSpace(m[1])), 140)
+	}
+	if m := cdBareUtilRe.FindStringSubmatch(cd); len(m) == 2 && strings.TrimSpace(m[1]) != "" {
+		return sanitizeFilename(filepath.Base(strings.TrimSpace(m[1])), 140)
+	}
+	return ""
+}
+
+func extractFilenameFromQueryCD(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	q := u.Query()
+	for _, key := range []string{"response-content-disposition", "rscd", "content-disposition"} {
+		if v := q.Get(key); v != "" {
+			if name := parseContentDispositionFilename(v); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func extractFilenameFromURLPath(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	seg := filepath.Base(u.Path)
+	if seg == "" || seg == "." || seg == "/" {
+		return ""
+	}
+	if dec, err := url.PathUnescape(seg); err == nil && dec != "" {
+		seg = dec
+	}
+	return sanitizeFilename(seg, 140)
+}
+
+func extensionFromMimeType(mime string) string {
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(mime, ";")[0]))
+	mimeMap := map[string]string{
+		"application/zip":                          ".zip",
+		"application/x-zip-compressed":             ".zip",
+		"application/pdf":                          ".pdf",
+		"application/x-rar-compressed":             ".rar",
+		"application/vnd.rar":                      ".rar",
+		"application/x-7z-compressed":              ".7z",
+		"application/gzip":                         ".gz",
+		"application/x-gzip":                       ".gz",
+		"application/x-tar":                        ".tar",
+		"application/x-msdownload":                 ".exe",
+		"application/vnd.microsoft.portable-executable": ".exe",
+		"application/x-msi":                        ".msi",
+		"application/vnd.android.package-archive":  ".apk",
+		"application/x-iso9660-image":              ".iso",
+		"application/msword":                       ".doc",
+		"application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+		"application/vnd.ms-excel":                 ".xls",
+		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+		"application/vnd.ms-powerpoint":            ".ppt",
+		"application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+		"video/mp4":                                ".mp4",
+		"video/x-matroska":                         ".mkv",
+		"video/webm":                               ".webm",
+		"audio/mpeg":                               ".mp3",
+		"audio/mp4":                                ".m4a",
+		"audio/wav":                                ".wav",
+		"audio/flac":                               ".flac",
+		"image/jpeg":                               ".jpg",
+		"image/png":                                ".png",
+		"image/webp":                               ".webp",
+		"image/gif":                                ".gif",
+		"text/plain":                               ".txt",
+		"text/csv":                                 ".csv",
+	}
+	if ext, ok := mimeMap[ct]; ok {
+		return ext
+	}
+	return ""
+}
+
+func detectMagicExtension(filePath string) string {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	buf := make([]byte, 32)
+	n, _ := f.Read(buf)
+	if n < 4 {
+		return ""
+	}
+	b := buf[:n]
+	switch {
+	case b[0] == 0x50 && b[1] == 0x4B && (b[2] == 0x03 || b[2] == 0x05 || b[2] == 0x07):
+		return ".zip"
+	case string(b[:5]) == "%PDF-":
+		return ".pdf"
+	case b[0] == 0x4D && b[1] == 0x5A:
+		return ".exe"
+	case n >= 7 && string(b[:7]) == "Rar!\x1a\x07\x00" || (n >= 8 && string(b[:8]) == "Rar!\x1a\x07\x01\x00"):
+		return ".rar"
+	case n >= 6 && b[0] == 0x37 && b[1] == 0x7A && b[2] == 0xBC && b[3] == 0xAF && b[4] == 0x27 && b[5] == 0x1C:
+		return ".7z"
+	case b[0] == 0x1F && b[1] == 0x8B:
+		return ".gz"
+	case n >= 12 && string(b[4:8]) == "ftyp":
+		return ".mp4"
+	case b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3:
+		return ".mkv"
+	case string(b[:3]) == "ID3" || (b[0] == 0xFF && (b[1]&0xE0) == 0xE0):
+		return ".mp3"
+	case b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47:
+		return ".png"
+	case b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF:
+		return ".jpg"
+	case n >= 12 && string(b[:4]) == "RIFF" && string(b[8:12]) == "WEBP":
+		return ".webp"
+	}
+	return ""
+}
+
+// resolveBestFilename applies strict 4-tier priority:
+// 1. Browser's suggested filename (if meaningful, not a bare UUID/opaque ID)
+// 2. Content-Disposition header (RFC 5987 filename* / quoted / bare) or response-content-disposition query param
+// 3. Original clicked URL path segment (before redirects) if it has a real extension
+// 4. Final URL path segment — appending extension from Content-Type if missing
+func resolveBestFilename(suggested, contentDisp, originalURL, finalURL, mimeType string) string {
+	candidates := []string{}
+
+	// Tier 1: browser suggested filename
+	if s := strings.TrimSpace(filepath.Base(suggested)); s != "" && s != "." && s != "/" && !looksLikeOpaqueFilename(s) {
+		candidates = append(candidates, sanitizeFilename(s, 140))
+	}
+
+	// Tier 2: Content-Disposition header or signed-URL response-content-disposition param
+	if cdName := parseContentDispositionFilename(contentDisp); cdName != "" && !looksLikeOpaqueFilename(cdName) {
+		candidates = append(candidates, cdName)
+	}
+	if qcd := extractFilenameFromQueryCD(finalURL); qcd != "" && !looksLikeOpaqueFilename(qcd) {
+		candidates = append(candidates, qcd)
+	}
+
+	// Tier 3: Original clicked URL (before redirects) if it looks like a real filename with extension
+	if origName := extractFilenameFromURLPath(originalURL); origName != "" && hasPlausibleExtension(origName) && !looksLikeOpaqueFilename(origName) {
+		candidates = append(candidates, origName)
+	}
+
+	// Pick first candidate that already has an extension, else first meaningful candidate
+	chosen := ""
+	for _, c := range candidates {
+		if hasPlausibleExtension(c) {
+			chosen = c
+			break
+		}
+	}
+	if chosen == "" && len(candidates) > 0 {
+		chosen = candidates[0]
+	}
+
+	// Tier 4: Last resort — final URL path segment
+	if chosen == "" {
+		if finName := extractFilenameFromURLPath(finalURL); finName != "" {
+			chosen = finName
+		} else if origName := extractFilenameFromURLPath(originalURL); origName != "" {
+			chosen = origName
+		} else {
+			chosen = "download"
+		}
+	}
+
+	// Ensure extension from Content-Type if still extensionless
+	if !hasPlausibleExtension(chosen) {
+		if ext := extensionFromMimeType(mimeType); ext != "" {
+			chosen = chosen + ext
+		}
+	}
+	return sanitizeFilename(chosen, 140)
+}
 
 func newUUID() string {
 	b := make([]byte, 16)

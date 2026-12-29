@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.0.0"
+    [string]$Version = "1.0.1"
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,6 +38,9 @@ Copy-Item -Path (Join-Path $repoRoot "scripts\setup-portable.ps1") -Destination 
 Copy-Item -Path (Join-Path $repoRoot "scripts\uninstall-portable.ps1") -Destination (Join-Path $stageDir "Uninstall-MZ-Downloader.ps1") -Force
 if (Test-Path (Join-Path $repoRoot "LICENSE")) {
     Copy-Item -Path (Join-Path $repoRoot "LICENSE") -Destination (Join-Path $stageDir "LICENSE") -Force
+}
+if (Test-Path (Join-Path $repoRoot "NOTICE")) {
+    Copy-Item -Path (Join-Path $repoRoot "NOTICE") -Destination (Join-Path $stageDir "NOTICE") -Force
 }
 if (Test-Path (Join-Path $repoRoot "THIRD-PARTY-NOTICES.md")) {
     Copy-Item -Path (Join-Path $repoRoot "THIRD-PARTY-NOTICES.md") -Destination (Join-Path $stageDir "THIRD-PARTY-NOTICES.md") -Force

@@ -117,6 +117,7 @@ type MediaAnalysisResult struct {
 
 type DownloadRequest struct {
 	URL                 string            `json:"url"`
+	OriginalURL         string            `json:"originalUrl,omitempty"`
 	Mode                string            `json:"mode"`
 	Title               string            `json:"title,omitempty"`
 	Thumbnail           string            `json:"thumbnail,omitempty"`
@@ -194,6 +195,7 @@ type HistoryEntry struct {
 
 type InterceptRequest struct {
 	URL         string `json:"url"`
+	OriginalURL string `json:"originalUrl,omitempty"`
 	Filename    string `json:"filename,omitempty"`
 	MimeType    string `json:"mimeType,omitempty"`
 	SizeBytes   int64  `json:"sizeBytes,omitempty"`

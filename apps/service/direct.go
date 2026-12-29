@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -40,11 +40,7 @@ type DirectMeta struct {
 	Segments    []SegmentState `json:"segments"`
 }
 
-var (
-	cdStarRe   = regexp.MustCompile(`(?i)filename\*=UTF-8''([^;\r\n]+)`)
-	cdQuotedRe = regexp.MustCompile(`(?i)filename="?([^";\r\n]+)"?`)
-	crTotalRe  = regexp.MustCompile(`/(\d+)$`)
-)
+var crTotalRe = regexp.MustCompile(`/(\d+)$`)
 
 func newHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
@@ -82,7 +78,7 @@ func probeDirectFile(rawURL string, headers map[string]string) DirectProbeResult
 	}
 
 	resp, err := doProbe("HEAD", "")
-	if err != nil || resp.StatusCode == 405 || resp.StatusCode == 403 {
+	if err != nil || resp.StatusCode >= 400 {
 		if resp != nil {
 			resp.Body.Close()
 		}
@@ -115,22 +111,11 @@ func probeDirectFile(rawURL string, headers map[string]string) DirectProbeResult
 		strings.Contains(ct, "text/plain") ||
 		strings.Contains(ct, "text/csv"))
 
-	filename := ""
-	if m := cdStarRe.FindStringSubmatch(cd); len(m) == 2 {
-		if dec, err := url.QueryUnescape(m[1]); err == nil {
-			filename = dec
-		} else {
-			filename = m[1]
-		}
-	} else if m := cdQuotedRe.FindStringSubmatch(cd); len(m) == 2 {
-		filename = m[1]
-	} else {
-		filename = extractFallbackTitle(resp.Request.URL.String())
-	}
+	filename := resolveBestFilename("", cd, rawURL, resp.Request.URL.String(), ct)
 
 	return DirectProbeResult{
 		IsDirectFile:  isBinaryOrMedia,
-		Filename:      sanitizeFilename(filename, 140),
+		Filename:      filename,
 		ContentLength: contentLen,
 		ContentType:   ct,
 		AcceptRanges:  acceptRanges,
@@ -185,8 +170,11 @@ func runDirectDownload(
 		finalURL = task.URL
 	}
 	filename := task.Filename
-	if filename == "" || filename == "download" {
-		filename = probe.Filename
+	if filename == "" || looksLikeOpaqueFilename(filename) || (!hasPlausibleExtension(filename) && hasPlausibleExtension(probe.Filename)) {
+		filename = resolveBestFilename(task.Filename, "", task.URL, finalURL, probe.ContentType)
+		if probe.Filename != "" && !looksLikeOpaqueFilename(probe.Filename) {
+			filename = probe.Filename
+		}
 	}
 	filename = sanitizeFilename(filename, 140)
 	finalPath := task.OutputPath
@@ -276,6 +264,14 @@ func runDirectDownload(
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			cb.OnError(fmt.Errorf("HTTP %d downloading file", resp.StatusCode))
 			return
+		}
+		if respCD := resp.Header.Get("Content-Disposition"); respCD != "" {
+			if cdName := parseContentDispositionFilename(respCD); cdName != "" && !looksLikeOpaqueFilename(cdName) {
+				base := filepath.Base(finalPath)
+				if looksLikeOpaqueFilename(base) || (!hasPlausibleExtension(base) && hasPlausibleExtension(cdName)) {
+					finalPath = ensureUniqueFilePath(task.DestinationDir, cdName, task.OverwriteExisting)
+				}
+			}
 		}
 		if resp.StatusCode == 200 {
 			// Server ignored Range, start from 0
@@ -555,6 +551,13 @@ func runDirectDownload(
 			_ = os.Remove(metaPath)
 			cb.OnError(err)
 			return
+		}
+	}
+
+	// If still extensionless, detect extension from file magic bytes (ZIP, PDF, EXE, MP4, etc.)
+	if !hasPlausibleExtension(filepath.Base(finalPath)) {
+		if magicExt := detectMagicExtension(partPath); magicExt != "" {
+			finalPath = ensureUniqueFilePath(task.DestinationDir, filepath.Base(finalPath)+magicExt, task.OverwriteExisting)
 		}
 	}
 

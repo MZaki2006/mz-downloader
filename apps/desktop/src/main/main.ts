@@ -415,12 +415,15 @@ function ensureBuiltInBrowserSession(): void {
   browserSession.on('will-download', (event, item) => {
     const url = item.getURL();
     if (!url || !/^https?:\/\//i.test(url)) return;
+    const urlChain = typeof item.getURLChain === 'function' ? item.getURLChain() : [];
+    const originalUrl = (urlChain && urlChain[0]) || url;
     event.preventDefault();
     browserSession.cookies.get({ url }).then((cookies) => {
       const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
       service
         .request('POST', '/intercept', {
           url,
+          originalUrl,
           filename: item.getFilename() || undefined,
           mimeType: item.getMimeType() || undefined,
           sizeBytes: item.getTotalBytes() > 0 ? item.getTotalBytes() : undefined,
@@ -740,7 +743,7 @@ function registerIpcHandlers(): void {
       binDir: clientPaths.binDir,
       apiPort: cfg.apiPort,
       apiToken: '',
-      version: app.getVersion() || '1.0.0',
+      version: app.getVersion() || '1.0.1',
     };
   });
 

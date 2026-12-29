@@ -194,6 +194,28 @@ func (m *DownloadManager) HandleIntercept(req InterceptRequest) map[string]any {
 		return h
 	}
 
+	// Resolve real filename & size BEFORE opening Download Info Dialog or queuing task
+	// so UUID/signed redirect URLs never appear as the filename anywhere in the UI.
+	hdrs := buildHeaders()
+	resolvedName := resolveBestFilename(req.Filename, "", req.OriginalURL, req.URL, req.MimeType)
+	if looksLikeOpaqueFilename(resolvedName) || !hasPlausibleExtension(resolvedName) || req.SizeBytes <= 0 {
+		probe := probeDirectFile(req.URL, hdrs)
+		if probe.Filename != "" && !looksLikeOpaqueFilename(probe.Filename) {
+			if looksLikeOpaqueFilename(resolvedName) || !hasPlausibleExtension(resolvedName) {
+				resolvedName = probe.Filename
+			}
+		} else if probe.ContentType != "" && !hasPlausibleExtension(resolvedName) {
+			resolvedName = resolveBestFilename(resolvedName, "", req.OriginalURL, probe.FinalURL, probe.ContentType)
+		}
+		if req.SizeBytes <= 0 && probe.ContentLength > 0 {
+			req.SizeBytes = probe.ContentLength
+		}
+		if req.MimeType == "" && probe.ContentType != "" {
+			req.MimeType = probe.ContentType
+		}
+	}
+	req.Filename = resolvedName
+
 	if req.IsPdfPrompt {
 		if !settings.PdfAutoDetect {
 			return map[string]any{"ok": true, "accepted": false}
@@ -244,6 +266,26 @@ func (m *DownloadManager) AddDownload(req DownloadRequest) DownloadTask {
 	if mode == "" {
 		mode = "direct"
 	}
+	if mode == "direct" {
+		// Ensure direct downloads added by pasting a URL also resolve Content-Disposition / real extension up front
+		resolved := resolveBestFilename(req.Filename, "", req.OriginalURL, req.URL, "")
+		if looksLikeOpaqueFilename(resolved) || !hasPlausibleExtension(resolved) {
+			probe := probeDirectFile(req.URL, req.Headers)
+			if probe.Filename != "" && !looksLikeOpaqueFilename(probe.Filename) {
+				resolved = probe.Filename
+			}
+			if req.EstimatedTotalBytes <= 0 && probe.ContentLength > 0 {
+				req.EstimatedTotalBytes = probe.ContentLength
+			}
+		}
+		if resolved != "" {
+			req.Filename = resolved
+			if req.Title == "" || looksLikeOpaqueFilename(req.Title) {
+				req.Title = resolved
+			}
+		}
+	}
+
 	category := req.Category
 	if category == "" {
 		switch mode {
@@ -477,6 +519,9 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 		task.Progress = 100
 		task.OutputPath = outputPath
 		task.Filename = filepath.Base(outputPath)
+		if task.Mode == "direct" && (task.Title == "" || looksLikeOpaqueFilename(task.Title) || (!hasPlausibleExtension(task.Title) && hasPlausibleExtension(task.Filename))) {
+			task.Title = task.Filename
+		}
 		task.DownloadedBytes = totalBytes
 		task.TotalBytes = totalBytes
 		task.SpeedBytesPerSec = 0

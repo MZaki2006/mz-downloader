@@ -55,7 +55,7 @@ Chrome / Edge Extension (MV3)                 On-Demand Electron + React UI
 
 ## Installation (For Windows Users)
 
-1. Go to the **[Releases](https://github.com/MZaki2006/mz-downloader/releases)** page and download **`MZ-Downloader-v1.0.0-win-x64.zip`** (and optionally verify it with the `.sha256` file).
+1. Go to the **[Releases](https://github.com/MZaki2006/mz-downloader/releases)** page and download **`MZ-Downloader-v1.0.1-win-x64.zip`** (and optionally verify it with the `.sha256` file).
 2. Extract the ZIP to a permanent folder (e.g., `D:\Apps\MZ Downloader` or `C:\Apps\MZ Downloader`).
 3. Double-click **`Setup-MZ-Downloader.bat`**:
    - Generates a fresh, private local bridge token on your PC
@@ -100,7 +100,9 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 ## License
 
-Licensed under the **GNU General Public License v3.0 (GPLv3)** — see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Anyone who distributes a modified version must publish their source code under GPLv3.
+Copyright (C) 2026 Mohamed Zaki (MZaki2006).
+
+Licensed under the **GNU General Public License v3.0 (GPLv3)** — see [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Anyone who distributes a modified version must publish their source code under GPLv3.
 
 ---
 
@@ -109,6 +111,6 @@ Licensed under the **GNU General Public License v3.0 (GPLv3)** — see [LICENSE]
 **MZ Downloader** هو برنامج تحميل مفتوح المصدر لنظام Windows يجمع بين **SnapTube** (تحميل الفيديوهات والصوتيات باختيار الجودة والحجم) و**IDM** (تحميل الملفات السريع متعدد الاتصالات مع الإيقاف المؤقت والاستئناف واعتراض تحميلات المتصفح واكتشاف ملفات PDF) و**متصفح مدمج بمانع إعلانات**، مع خدمة خلفية خفيفة جداً مكتوبة بلغة Go (~12–16 ميجابايت فقط في الخلفية بدون أي عمليات Electron عند إغلاق النافذة).
 
 **طريقة التثبيت:**
-1. حمّل ملف **`MZ-Downloader-v1.0.0-win-x64.zip`** من صفحة **Releases** وفك ضغطه في أي مجلد دائم.
+1. حمّل ملف **`MZ-Downloader-v1.0.1-win-x64.zip`** من صفحة **Releases** وفك ضغطه في أي مجلد دائم.
 2. شغّل **`Setup-MZ-Downloader.bat`** لإنشاء الاختصارات وتوليد رمز حماية محلي جديد وتشغيل الخدمة في شريط المهام.
 3. لإضافة المتصفح: افتح `chrome://extensions` ← فعّل **Developer mode** ← اضغط **Load unpacked** واختر مجلد **`extension`**.
