@@ -448,7 +448,7 @@ export default function DownloadWindow({ taskId }: Props) {
             <X size={14} /> {t(lang, 'btnCancel')}
           </button>
         )}
-        {task.status === 'completed' && task.outputPath && (
+        {(task.status === 'completed' || task.status === 'failed') && task.outputPath && (
           <>
             <button className="btn btn-primary btn-sm" onClick={() => window.mzApi.openFile(task.outputPath!)}>
               <ExternalLink size={14} /> {t(lang, 'btnOpenFile')}

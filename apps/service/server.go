@@ -101,7 +101,7 @@ func startHTTPServer(mgr *DownloadManager) (*http.Server, error) {
 				"ok":                          true,
 				"app":                         "MZ Downloader",
 				"service":                     "mz-service",
-				"version":                     "1.0.2",
+				"version":                     "1.0.3",
 				"language":                    cur.Language,
 				"interceptBrowserDownloads":   cur.InterceptBrowserDownloads,
 				"pdfAutoDetect":               cur.PdfAutoDetect,

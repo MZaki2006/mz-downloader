@@ -1299,7 +1299,7 @@ export default function App() {
                         <X size={16} />
                       </button>
                     )}
-                    {task.status === 'completed' && task.outputPath && (
+                    {(task.status === 'completed' || task.status === 'failed') && task.outputPath && (
                       <>
                         <button
                           className="btn btn-secondary btn-sm"

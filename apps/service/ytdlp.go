@@ -456,9 +456,10 @@ func (e *YtDlpEngine) AnalyzeUrl(ctx context.Context, rawURL string) (*MediaAnal
 }
 
 type MediaDownloadCallbacks struct {
-	OnProgress func(downloaded, total int64, totalApprox bool, speed float64, eta int, stage string)
-	OnComplete func(outputPath string, totalBytes int64)
-	OnError    func(err *FriendlyError)
+	OnProgress         func(downloaded, total int64, totalApprox bool, speed float64, eta int, stage string)
+	OnComplete         func(outputPath string, totalBytes int64)
+	OnError            func(err *FriendlyError)
+	OnErrorWithKeptFile func(keptPath string, keptBytes int64, err *FriendlyError)
 }
 
 type ytStreamProgress struct {
@@ -518,6 +519,129 @@ func isSidecarFile(filename string) bool {
 	return false
 }
 
+func findOutputFileOnDisk(finalPath, destDir, baseName, mode, expectedExt string, runStart time.Time) (string, int64) {
+	expectedExt = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(expectedExt)), ".")
+	for attempt := 0; attempt < 4; attempt++ {
+		if attempt > 0 {
+			time.Sleep(250 * time.Millisecond)
+		}
+		// 1. Direct path reported by yt-dlp
+		if fp := strings.Trim(strings.TrimSpace(finalPath), `"`); fp != "" && fp != "NA" {
+			if st, err := os.Stat(fp); err == nil && !st.IsDir() && st.Size() > 0 {
+				return fp, st.Size()
+			}
+		}
+		// 2. Exact expected UTF-8 path (handles Arabic/Unicode titles even if stdout codepage mangled finalPath)
+		if destDir != "" && baseName != "" && baseName != "%(title).110B" && expectedExt != "" {
+			cand := filepath.Join(destDir, baseName+"."+expectedExt)
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Size() > 0 {
+				return cand, st.Size()
+			}
+		}
+		// 3. Scan destination directory for matching non-temp output file
+		if destDir != "" {
+			entries, err := os.ReadDir(destDir)
+			if err == nil {
+				var bestPath string
+				var bestSize int64
+				var bestMod time.Time
+				bestExactExt := false
+				cutoff := runStart.Add(-3 * time.Second)
+				for _, de := range entries {
+					if de.IsDir() {
+						continue
+					}
+					name := de.Name()
+					lower := strings.ToLower(name)
+					if strings.HasSuffix(lower, ".part") || strings.HasSuffix(lower, ".ytdl") || strings.HasSuffix(lower, ".mzpart") || strings.HasSuffix(lower, ".mzmeta.json") || isSidecarFile(name) {
+						continue
+					}
+					ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
+					if ext == "" {
+						continue
+					}
+					info, err := de.Info()
+					if err != nil || info.Size() <= 0 {
+						continue
+					}
+					nameMatch := baseName != "" && baseName != "%(title).110B" && strings.HasPrefix(name, baseName)
+					recentMatch := !info.ModTime().Before(cutoff)
+					if !nameMatch && !recentMatch {
+						continue
+					}
+					isExact := expectedExt != "" && ext == expectedExt
+					if !isExact && mode == "audio" {
+						switch ext {
+						case "mp3", "m4a", "wav", "flac", "opus", "ogg", "aac":
+						default:
+							continue
+						}
+					} else if !isExact && mode != "audio" {
+						switch ext {
+						case "mp4", "mkv", "webm", "mov", "avi":
+						default:
+							continue
+						}
+					}
+					if bestPath == "" || (isExact && !bestExactExt) || (isExact == bestExactExt && info.ModTime().After(bestMod)) {
+						bestPath = filepath.Join(destDir, name)
+						bestSize = info.Size()
+						bestMod = info.ModTime()
+						bestExactExt = isExact
+					}
+				}
+				if bestPath != "" {
+					return bestPath, bestSize
+				}
+			}
+		}
+	}
+	return "", 0
+}
+
+func findOriginalAudioFile(destDir, baseName string, runStart time.Time) (string, int64) {
+	if destDir == "" {
+		return "", 0
+	}
+	sourceExts := []string{"m4a", "webm", "opus", "ogg", "aac", "mp4"}
+	if baseName != "" && baseName != "%(title).110B" {
+		for _, ext := range sourceExts {
+			cand := filepath.Join(destDir, baseName+"."+ext)
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Size() > 0 {
+				return cand, st.Size()
+			}
+		}
+	}
+	entries, err := os.ReadDir(destDir)
+	if err != nil {
+		return "", 0
+	}
+	cutoff := runStart.Add(-3 * time.Second)
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
+		isSrc := false
+		for _, se := range sourceExts {
+			if ext == se {
+				isSrc = true
+				break
+			}
+		}
+		if !isSrc {
+			continue
+		}
+		info, err := de.Info()
+		if err != nil || info.Size() <= 0 || info.ModTime().Before(cutoff) {
+			continue
+		}
+		return filepath.Join(destDir, name), info.Size()
+	}
+	return "", 0
+}
+
 func (e *YtDlpEngine) StartMediaDownload(
 	ctx context.Context,
 	task DownloadTask,
@@ -536,9 +660,27 @@ func (e *YtDlpEngine) StartMediaDownload(
 		baseName = "%(title).110B"
 	}
 
-	runAttempt := func(attempt int) (string, int64, string, bool) {
+	expectedExt := "mp4"
+	if task.Mode == "audio" {
+		expectedExt = strings.ToLower(strings.TrimSpace(task.AudioFormat))
+		if expectedExt == "" {
+			expectedExt = "mp3"
+		}
+	}
+
+	supportsThumbEmbed := func(ext string) bool {
+		switch ext {
+		case "mp3", "m4a", "flac", "opus":
+			return true
+		}
+		return false
+	}
+
+	runStart := time.Now()
+
+	runAttempt := func(attempt int, embedThumb bool) (string, int64, string, bool, bool) {
 		if ctx.Err() != nil {
-			return "", 0, "", false
+			return "", 0, "", false, false
 		}
 		outTemplate := filepath.Join(task.DestinationDir, baseName+".%(ext)s")
 		args := append([]string{}, e.nodeRuntimeArg...)
@@ -564,10 +706,7 @@ func (e *YtDlpEngine) StartMediaDownload(
 			args = append(args, "--limit-rate", fmt.Sprintf("%dK", speedLimitKBps))
 		}
 		if task.Mode == "audio" {
-			afmt := task.AudioFormat
-			if afmt == "" {
-				afmt = "mp3"
-			}
+			afmt := expectedExt
 			abr := task.AudioBitrate
 			if abr <= 0 {
 				abr = 192
@@ -577,9 +716,11 @@ func (e *YtDlpEngine) StartMediaDownload(
 				"-x",
 				"--audio-format", afmt,
 				"--audio-quality", fmt.Sprintf("%dK", abr),
-				"--embed-thumbnail",
 				"--add-metadata",
 			)
+			if embedThumb && supportsThumbEmbed(afmt) {
+				args = append(args, "--embed-thumbnail")
+			}
 		} else {
 			fmtSelector := task.VideoFormatID
 			if fmtSelector == "" || fmtSelector == "best" {
@@ -594,19 +735,19 @@ func (e *YtDlpEngine) StartMediaDownload(
 
 		cmd := exec.Command(e.paths.YtdlpPath, args...)
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		cmd.Env = append(os.Environ(), "PYTHONIOENCODING=utf-8")
+		cmd.Env = append(os.Environ(), "PYTHONUTF8=1", "PYTHONIOENCODING=utf-8")
 
 		stdoutPipe, err := cmd.StdoutPipe()
 		if err != nil {
-			return "", 0, err.Error(), false
+			return "", 0, err.Error(), false, false
 		}
 		stderrPipe, err := cmd.StderrPipe()
 		if err != nil {
-			return "", 0, err.Error(), false
+			return "", 0, err.Error(), false, false
 		}
 
 		if err := cmd.Start(); err != nil {
-			return "", 0, err.Error(), false
+			return "", 0, err.Error(), false, false
 		}
 
 		// Watch context cancellation and kill the ENTIRE Windows process tree (yt-dlp bootloader + child + ffmpeg)
@@ -829,7 +970,7 @@ func (e *YtDlpEngine) StartMediaDownload(
 			if deletePartialOnCancel.Load() {
 				cleanupTaskPartials(task)
 			}
-			return "", 0, "", false
+			return "", 0, "", false, false
 		}
 
 		if waitErr != nil {
@@ -838,28 +979,55 @@ func (e *YtDlpEngine) StartMediaDownload(
 				errText = waitErr.Error()
 			}
 			lowerErr := strings.ToLower(errText)
+
+			// If thumbnail/metadata embedding failed AFTER conversion already produced the target file, keep it and succeed!
+			if task.Mode == "audio" && (strings.Contains(lowerErr, "thumbnail") || strings.Contains(lowerErr, "metadata") || strings.Contains(lowerErr, "mutagen") || strings.Contains(lowerErr, "atomicparsley")) {
+				if fp, sz := findOutputFileOnDisk(finalPath, task.DestinationDir, baseName, task.Mode, expectedExt, runStart); fp != "" && sz > 0 && strings.EqualFold(strings.TrimPrefix(filepath.Ext(fp), "."), expectedExt) {
+					return fp, sz, "", false, false
+				}
+				if embedThumb {
+					return "", 0, errText, false, true
+				}
+			}
+
 			shouldRetry403 := attempt == 0 && (strings.Contains(lowerErr, "403") || strings.Contains(lowerErr, "forbidden") || strings.Contains(lowerErr, "expired"))
-			return "", 0, errText, shouldRetry403
+			return "", 0, errText, shouldRetry403, false
 		}
 
-		// Verify final file exists on disk with size > 0
-		if finalPath != "" {
-			if st, err := os.Stat(finalPath); err == nil && st.Size() > 0 {
-				return finalPath, st.Size(), "", false
-			}
+		// Verify final file exists on disk with size > 0 (handles UTF-8/Arabic paths reliably)
+		if fp, sz := findOutputFileOnDisk(finalPath, task.DestinationDir, baseName, task.Mode, expectedExt, runStart); fp != "" && sz > 0 {
+			return fp, sz, "", false, false
 		}
-		return "", 0, "final output file was not found on disk after download", false
+		errDetail := "OUTPUT_FILE_MISSING: final output file could not be verified on disk after download"
+		if len(stderrLines) > 0 {
+			errDetail += "\n" + strings.Join(stderrLines, "\n")
+		}
+		return "", 0, errDetail, false, false
 	}
 
-	outPath, size, errText, retry403 := runAttempt(0)
-	if retry403 && ctx.Err() == nil {
+	outPath, size, errText, retry403, retryNoThumb := runAttempt(0, true)
+	if retryNoThumb && ctx.Err() == nil {
+		outPath, size, errText, _, _ = runAttempt(1, false)
+	} else if retry403 && ctx.Err() == nil {
 		time.Sleep(1200 * time.Millisecond)
-		outPath, size, errText, _ = runAttempt(1)
+		outPath, size, errText, _, _ = runAttempt(1, true)
 	}
 	if ctx.Err() != nil {
 		return
 	}
 	if errText != "" || outPath == "" || size <= 0 {
+		// If audio conversion genuinely failed, check if the downloaded source audio is still on disk and keep it!
+		if task.Mode == "audio" {
+			if keptPath, keptSize := findOriginalAudioFile(task.DestinationDir, baseName, runStart); keptPath != "" && keptSize > 0 {
+				if cb.OnErrorWithKeptFile != nil {
+					cb.OnErrorWithKeptFile(keptPath, keptSize, mapToFriendlyError("AUDIO_CONVERSION_KEPT: "+errText))
+					return
+				}
+			}
+			if !strings.HasPrefix(errText, "OUTPUT_FILE_MISSING:") {
+				errText = "AUDIO_CONVERSION_FAILED: " + errText
+			}
+		}
 		cb.OnError(mapToFriendlyError(errText))
 		return
 	}

@@ -743,7 +743,7 @@ function registerIpcHandlers(): void {
       binDir: clientPaths.binDir,
       apiPort: cfg.apiPort,
       apiToken: '',
-      version: app.getVersion() || '1.0.2',
+      version: app.getVersion() || '1.0.3',
     };
   });
 

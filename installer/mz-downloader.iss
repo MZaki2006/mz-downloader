@@ -3,7 +3,7 @@
 ; preserves existing data/settings/history/token on upgrade, and registers a clean uninstaller.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.2"
+  #define AppVersion "1.0.3"
 #endif
 
 #ifndef StageDir

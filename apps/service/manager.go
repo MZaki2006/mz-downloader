@@ -636,6 +636,31 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 		finishJob()
 	}
 
+	onFailWithKeptFile := func(keptPath string, keptBytes int64, ferr *FriendlyError) {
+		if !isStillCurrent() {
+			return
+		}
+		muTask.Lock()
+		task.Status = "failed"
+		task.OutputPath = keptPath
+		task.Filename = filepath.Base(keptPath)
+		if keptBytes > 0 {
+			task.DownloadedBytes = keptBytes
+			task.TotalBytes = keptBytes
+			task.TotalIsApproximate = false
+		}
+		task.SpeedBytesPerSec = 0
+		task.EtaSeconds = 0
+		task.Error = ferr
+		failedTask := task
+		muTask.Unlock()
+
+		m.store.UpdateTask(failedTask, true)
+		m.Broadcast("task-updated", failedTask)
+		m.Broadcast("tasks-changed", m.store.GetTasks())
+		finishJob()
+	}
+
 	go func() {
 		if task.Mode == "direct" {
 			runDirectDownload(ctx, task, settings.ConnectionsPerFile, settings.SpeedLimitKBps, delFlag, DirectCallbacks{
@@ -652,8 +677,9 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 				OnProgress: func(downloaded, total int64, totalApprox bool, speed float64, eta int, stage string) {
 					updateProgress(downloaded, total, totalApprox, speed, eta, stage, 4)
 				},
-				OnComplete: onComplete,
-				OnError:    onFail,
+				OnComplete:          onComplete,
+				OnError:             onFail,
+				OnErrorWithKeptFile: onFailWithKeptFile,
 			})
 		}
 		if ctx.Err() != nil {

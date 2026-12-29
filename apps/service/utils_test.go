@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestResolveBestFilename(t *testing.T) {
@@ -98,5 +99,30 @@ func TestDetectMagicExtension(t *testing.T) {
 	}
 	if ext := detectMagicExtension(pdfPath); ext != ".pdf" {
 		t.Errorf("detectMagicExtension(pdf) = %q, want .pdf", ext)
+	}
+}
+
+func TestFindOutputFileOnDiskArabicFallback(t *testing.T) {
+	dir := t.TempDir()
+	arabicTitle := "لماذا فشل مرموش في تكرار نموذج صلاح"
+	mp3Path := filepath.Join(dir, arabicTitle+".mp3")
+	if err := os.WriteFile(mp3Path, []byte("ID3\x03\x00\x00\x00\x00\x00\x00dummy-mp3"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate Windows codepage-mangled finalPath from yt-dlp stdout
+	mangled := filepath.Join(dir, "????? ??? ????? ?? ????? ????? ????.mp3")
+	gotPath, gotSize := findOutputFileOnDisk(mangled, dir, arabicTitle, "audio", "mp3", time.Now())
+	if gotPath != mp3Path || gotSize == 0 {
+		t.Fatalf("findOutputFileOnDisk() = (%q, %d), want (%q, >0)", gotPath, gotSize, mp3Path)
+	}
+
+	// Verify conversion/missing output errors NEVER map to NOT_FOUND ("video removed")
+	e1 := mapToFriendlyError("OUTPUT_FILE_MISSING: final output file could not be verified")
+	if e1.Code != "OUTPUT_FILE_MISSING" {
+		t.Errorf("mapToFriendlyError(OUTPUT_FILE_MISSING) = %q, want OUTPUT_FILE_MISSING", e1.Code)
+	}
+	e2 := mapToFriendlyError("AUDIO_CONVERSION_KEPT: ffmpeg exited with code 1")
+	if e2.Code != "AUDIO_CONVERSION_KEPT" {
+		t.Errorf("mapToFriendlyError(AUDIO_CONVERSION_KEPT) = %q, want AUDIO_CONVERSION_KEPT", e2.Code)
 	}
 }

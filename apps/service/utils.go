@@ -473,7 +473,40 @@ func mapToFriendlyError(raw string) *FriendlyError {
 			SuggestionEn:     "This restriction is enforced by the source website.",
 			TechnicalDetails: raw,
 		}
-	case strings.Contains(lower, "video unavailable") || strings.Contains(lower, "404") || strings.Contains(lower, "not found") || strings.Contains(lower, "has been removed"):
+	case strings.Contains(lower, "audio_conversion_kept:"):
+		return &FriendlyError{
+			Code:             "AUDIO_CONVERSION_KEPT",
+			TitleAr:          "فشل تحويل الصوت (تم حفظ الملف الأصلي)",
+			TitleEn:          "Audio Conversion Failed (Original Saved)",
+			MessageAr:        "اكتمل تحميل الصوت لكن تعذّر تحويله إلى الصيغة المطلوبة. تم الاحتفاظ بملف الصوت الأصلي في مجلد الموسيقى ويمكنك فتحه أو الضغط على إعادة المحاولة.",
+			MessageEn:        "Audio downloaded completely, but converting to the requested format failed. The original audio file was kept in your Music folder — you can open it or click Retry.",
+			SuggestionAr:     "اضغط فتح الملف لتشغيل الصوت الأصلي، أو إعادة المحاولة لتحويله بدون إعادة التحميل.",
+			SuggestionEn:     "Click Open File to play the original audio, or Retry to convert without re-downloading.",
+			TechnicalDetails: strings.TrimSpace(strings.TrimPrefix(raw, "AUDIO_CONVERSION_KEPT:")),
+		}
+	case strings.Contains(lower, "audio_conversion_failed:") || strings.Contains(lower, "postprocessing") || strings.Contains(lower, "extractaudio") || strings.Contains(lower, "ffmpeg"):
+		return &FriendlyError{
+			Code:             "CONVERSION_FAILED",
+			TitleAr:          "فشل تحويل أو دمج الملف",
+			TitleEn:          "Media Conversion Failed",
+			MessageAr:        "اكتمل التحميل لكن حدث خطأ أثناء تحويل الصوت أو دمج الفيديو عبر ffmpeg.",
+			MessageEn:        "Download finished, but converting audio or merging streams with ffmpeg failed.",
+			SuggestionAr:     "اضغط إعادة المحاولة أو تحقق من التفاصيل التقنية أدناه.",
+			SuggestionEn:     "Click Retry or check the technical details below.",
+			TechnicalDetails: strings.TrimSpace(strings.TrimPrefix(raw, "AUDIO_CONVERSION_FAILED:")),
+		}
+	case strings.Contains(lower, "output_file_missing:"):
+		return &FriendlyError{
+			Code:             "OUTPUT_FILE_MISSING",
+			TitleAr:          "تعذّر التحقق من الملف النهائي على القرص",
+			TitleEn:          "Final Output File Missing",
+			MessageAr:        "انتهت عملية التحميل لكن لم نتمكن من العثور على الملف النهائي في مجلد الحفظ.",
+			MessageEn:        "The download finished, but the final output file could not be verified in the destination folder.",
+			SuggestionAr:     "تحقق من مجلد التحميلات أو اضغط إعادة المحاولة.",
+			SuggestionEn:     "Check your download folder or click Retry.",
+			TechnicalDetails: strings.TrimSpace(strings.TrimPrefix(raw, "OUTPUT_FILE_MISSING:")),
+		}
+	case strings.Contains(lower, "video unavailable") || strings.Contains(lower, "404") || strings.Contains(lower, "has been removed") || strings.Contains(lower, "this video is unavailable"):
 		return &FriendlyError{
 			Code:             "NOT_FOUND",
 			TitleAr:          "الرابط غير متاح أو تم حذفه",
