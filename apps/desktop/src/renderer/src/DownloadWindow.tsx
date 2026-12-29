@@ -29,9 +29,26 @@ interface Props {
 export default function DownloadWindow({ taskId }: Props) {
   const [task, setTask] = useState<DownloadTask | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const lang = settings?.language || 'ar';
   const isAr = lang === 'ar';
+
+  const runAction = async (name: string, fn: () => Promise<boolean>) => {
+    setBusyAction(name);
+    setActionError(null);
+    try {
+      const ok = await fn();
+      if (!ok) {
+        setActionError(isAr ? 'تعذّر تنفيذ الإجراء على هذا التنزيل.' : 'Could not perform action on this download.');
+      }
+    } catch {
+      setActionError(isAr ? 'تعذّر الاتصال بخدمة التحميل.' : 'Could not reach the download service.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   useEffect(() => {
     document.documentElement.lang = lang;
@@ -51,9 +68,13 @@ export default function DownloadWindow({ taskId }: Props) {
     const offTask = window.mzApi.onTaskUpdated((updated) => {
       if (updated.id === taskId) setTask({ ...updated });
     });
+    const offRemoved = window.mzApi.onTaskRemoved((removedId) => {
+      if (removedId === taskId) window.mzApi.closeCurrentWindow();
+    });
     const offSet = window.mzApi.onSettingsUpdated((s) => setSettings(s));
     return () => {
       offTask();
+      offRemoved();
       offSet();
     };
   }, [taskId]);
@@ -301,7 +322,7 @@ export default function DownloadWindow({ taskId }: Props) {
             <span className="tabular" style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>
               {isIndeterminate
                 ? formatBytes(smooth.downloadedBytes)
-                : `${formatBytes(smooth.downloadedBytes)} / ${formatBytes(smooth.totalBytes)}`}
+                : `${formatBytes(smooth.downloadedBytes)} / ${smooth.totalIsApproximate ? '~' : ''}${formatBytes(smooth.totalBytes)}`}
             </span>
           </div>
           <div className="progress-track" style={{ height: 10 }}>
@@ -365,6 +386,14 @@ export default function DownloadWindow({ taskId }: Props) {
             )}
           </div>
         )}
+        {actionError && (
+          <div className="error-card" style={{ marginTop: 0, padding: '8px 12px', fontSize: 12.5 }}>
+            <div className="error-title" style={{ fontSize: 12.5 }}>
+              <AlertCircle size={14} />
+              <span>{actionError}</span>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Pinned Footer */}
@@ -380,23 +409,42 @@ export default function DownloadWindow({ taskId }: Props) {
           background: 'var(--bg-secondary)',
         }}
       >
-        {(task.status === 'downloading' || task.status === 'queued') && (
-          <button className="btn btn-secondary btn-sm" onClick={() => window.mzApi.pauseTask(task.id)}>
+        {(task.status === 'downloading' || task.status === 'queued' || task.status === 'merging') && (
+          <button
+            className="btn btn-secondary btn-sm"
+            disabled={busyAction !== null}
+            onClick={() => runAction('pause', () => window.mzApi.pauseTask(task.id))}
+          >
             <Pause size={14} /> {t(lang, 'btnPause')}
           </button>
         )}
         {task.status === 'paused' && (
-          <button className="btn btn-primary btn-sm" onClick={() => window.mzApi.resumeTask(task.id)}>
+          <button
+            className="btn btn-primary btn-sm"
+            disabled={busyAction !== null}
+            onClick={() => runAction('resume', () => window.mzApi.resumeTask(task.id))}
+          >
             <Play size={14} /> {t(lang, 'btnResume')}
           </button>
         )}
         {(task.status === 'failed' || task.status === 'cancelled') && (
-          <button className="btn btn-primary btn-sm" onClick={() => window.mzApi.retryTask(task.id)}>
+          <button
+            className="btn btn-primary btn-sm"
+            disabled={busyAction !== null}
+            onClick={() => runAction('retry', () => window.mzApi.retryTask(task.id))}
+          >
             <RefreshCw size={14} /> {t(lang, 'btnRetry')}
           </button>
         )}
-        {(task.status === 'downloading' || task.status === 'queued' || task.status === 'paused') && (
-          <button className="btn btn-danger btn-sm" onClick={() => window.mzApi.cancelTask(task.id)}>
+        {(task.status === 'downloading' ||
+          task.status === 'queued' ||
+          task.status === 'paused' ||
+          task.status === 'merging') && (
+          <button
+            className="btn btn-danger btn-sm"
+            disabled={busyAction !== null}
+            onClick={() => runAction('cancel', () => window.mzApi.cancelTask(task.id, true))}
+          >
             <X size={14} /> {t(lang, 'btnCancel')}
           </button>
         )}

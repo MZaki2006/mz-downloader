@@ -743,7 +743,7 @@ function registerIpcHandlers(): void {
       binDir: clientPaths.binDir,
       apiPort: cfg.apiPort,
       apiToken: '',
-      version: app.getVersion() || '1.0.1',
+      version: app.getVersion() || '1.0.2',
     };
   });
 
@@ -791,6 +791,10 @@ if (!gotLock) {
         mainWindow?.webContents.send('mz:task-updated', data);
         const dlWin = downloadWindows.get(data?.id);
         if (dlWin && !dlWin.isDestroyed()) dlWin.webContents.send('mz:task-updated', data);
+      } else if (eventName === 'task-removed' && data?.id) {
+        mainWindow?.webContents.send('mz:task-removed', data.id);
+        const dlWin = downloadWindows.get(data.id);
+        if (dlWin && !dlWin.isDestroyed()) dlWin.webContents.send('mz:task-removed', data.id);
       } else if (eventName === 'tasks-changed') {
         mainWindow?.webContents.send('mz:tasks-changed', data);
       } else if (eventName === 'history-updated') {

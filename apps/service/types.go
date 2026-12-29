@@ -157,6 +157,7 @@ type DownloadTask struct {
 	Progress                float64           `json:"progress"`
 	DownloadedBytes         int64             `json:"downloadedBytes"`
 	TotalBytes              int64             `json:"totalBytes"`
+	TotalIsApproximate      bool              `json:"totalIsApproximate,omitempty"`
 	SpeedBytesPerSec        float64           `json:"speedBytesPerSec"`
 	AverageSpeedBytesPerSec float64           `json:"averageSpeedBytesPerSec,omitempty"`
 	ElapsedSeconds          int               `json:"elapsedSeconds,omitempty"`

@@ -97,7 +97,7 @@ function SmoothProgressBlock({ task, lang }: { task: DownloadTask; lang: 'ar' | 
         </span>
         <span dir="ltr" style={{ fontVariantNumeric: 'tabular-nums' }}>
           {smooth.totalBytes > 0
-            ? `${formatBytes(smooth.downloadedBytes)} / ${formatBytes(smooth.totalBytes)}`
+            ? `${formatBytes(smooth.downloadedBytes)} / ${smooth.totalIsApproximate ? '~' : ''}${formatBytes(smooth.totalBytes)}`
             : formatBytes(smooth.downloadedBytes)}
         </span>
         {task.status === 'downloading' && (
@@ -148,6 +148,9 @@ export default function App() {
   // Downloads & History filters
   const [dlFilter, setDlFilter] = useState<DownloadFilter>('all');
   const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
+  const [busyTaskIds, setBusyTaskIds] = useState<Set<string>>(new Set());
+  const [actionError, setActionError] = useState<string | null>(null);
+  const removedIdsRef = useRef<Set<string>>(new Set());
   const [historySearch, setHistorySearch] = useState('');
 
   // Discover / Browser / Quality Picker Modal
@@ -193,12 +196,23 @@ export default function App() {
     })();
 
     const offTask = window.mzApi.onTaskUpdated((updated) => {
+      if (removedIdsRef.current.has(updated.id)) return;
       setTasks((prev) => {
         const idx = prev.findIndex((item) => item.id === updated.id);
         if (idx === -1) return [updated, ...prev];
         const copy = [...prev];
         copy[idx] = updated;
         return copy;
+      });
+    });
+    const offRemoved = window.mzApi.onTaskRemoved((removedId) => {
+      removedIdsRef.current.add(removedId);
+      setTasks((prev) => prev.filter((item) => item.id !== removedId));
+      setSelectedTaskIds((prev) => {
+        if (!prev.has(removedId)) return prev;
+        const next = new Set(prev);
+        next.delete(removedId);
+        return next;
       });
     });
     const offTasks = window.mzApi.onTasksChanged((all) => setTasks(all));
@@ -219,6 +233,7 @@ export default function App() {
 
     return () => {
       offTask();
+      offRemoved();
       offTasks();
       offHist();
       offSet();
@@ -971,6 +986,37 @@ export default function App() {
     const allSelected =
       filteredTasks.length > 0 && filteredTasks.every((t) => selectedTaskIds.has(t.id));
 
+    const runControl = async (taskId: string | null, fn: () => Promise<boolean>) => {
+      setActionError(null);
+      if (taskId) {
+        setBusyTaskIds((prev) => new Set(prev).add(taskId));
+      }
+      try {
+        const ok = await fn();
+        if (!ok) {
+          setActionError(
+            lang === 'ar'
+              ? 'تعذّر تنفيذ الإجراء على هذا التنزيل. حاول مرة أخرى.'
+              : 'Could not perform action on this download. Please try again.'
+          );
+        }
+      } catch {
+        setActionError(
+          lang === 'ar'
+            ? 'تعذّر الاتصال بخدمة التحميل الخلفية.'
+            : 'Could not reach the background download service.'
+        );
+      } finally {
+        if (taskId) {
+          setBusyTaskIds((prev) => {
+            const next = new Set(prev);
+            next.delete(taskId);
+            return next;
+          });
+        }
+      }
+    };
+
     const handleCancelAll = () => {
       if (!window.confirm(lang === 'ar' ? 'إلغاء جميع التحميلات النشطة وفي الانتظار؟' : 'Cancel all active and queued downloads?')) {
         return;
@@ -980,13 +1026,24 @@ export default function App() {
           ? 'هل تريد حذف الملفات الجزئية (المؤقتة) أيضاً؟\nاضغط OK لحذفها، أو Cancel للاحتفاظ بها للاستئناف لاحقاً.'
           : 'Also delete partial temporary files?\nClick OK to delete them, or Cancel to keep them.'
       );
-      window.mzApi.cancelAll(deletePartial);
+      void runControl(null, () => window.mzApi.cancelAll(deletePartial));
     };
 
     const selectedArr = Array.from(selectedTaskIds);
 
     return (
       <div>
+        {actionError && (
+          <div className="error-card" style={{ marginBottom: 12, padding: '10px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div className="error-title" style={{ fontSize: 13 }}>
+              <AlertCircle size={16} />
+              <span>{actionError}</span>
+            </div>
+            <button className="btn btn-secondary btn-sm" onClick={() => setActionError(null)}>
+              {t(lang, 'dismiss')}
+            </button>
+          </div>
+        )}
         <div className="page-header">
           <div>
             <h1 className="page-title">{t(lang, 'navDownloads')}</h1>
@@ -998,10 +1055,10 @@ export default function App() {
           {/* Bulk Controls Bar */}
           {tasks.length > 0 && (
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button className="btn btn-secondary btn-sm" onClick={() => window.mzApi.pauseAll()}>
+              <button className="btn btn-secondary btn-sm" onClick={() => void runControl(null, () => window.mzApi.pauseAll())}>
                 <Pause size={14} /> {lang === 'ar' ? 'إيقاف الكل مؤقتاً' : 'Pause All'}
               </button>
-              <button className="btn btn-primary btn-sm" onClick={() => window.mzApi.resumeAll()}>
+              <button className="btn btn-primary btn-sm" onClick={() => void runControl(null, () => window.mzApi.resumeAll())}>
                 <Play size={14} /> {lang === 'ar' ? 'استئناف الكل' : 'Resume All'}
               </button>
               <button className="btn btn-danger btn-sm" onClick={handleCancelAll}>
@@ -1078,26 +1135,29 @@ export default function App() {
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button
                 className="btn btn-secondary btn-sm"
-                onClick={() => window.mzApi.bulkAction(selectedArr, 'pause')}
+                onClick={() => void runControl(null, () => window.mzApi.bulkAction(selectedArr, 'pause'))}
               >
                 <Pause size={13} /> {t(lang, 'btnPause')}
               </button>
               <button
                 className="btn btn-primary btn-sm"
-                onClick={() => window.mzApi.bulkAction(selectedArr, 'resume')}
+                onClick={() => void runControl(null, () => window.mzApi.bulkAction(selectedArr, 'resume'))}
               >
                 <Play size={13} /> {t(lang, 'btnResume')}
               </button>
               <button
                 className="btn btn-danger btn-sm"
-                onClick={() => window.mzApi.bulkAction(selectedArr, 'cancel', true)}
+                onClick={() => void runControl(null, () => window.mzApi.bulkAction(selectedArr, 'cancel', true))}
               >
                 <X size={13} /> {t(lang, 'btnCancel')}
               </button>
               <button
                 className="btn btn-danger btn-sm"
                 onClick={() => {
-                  window.mzApi.bulkAction(selectedArr, 'delete', false);
+                  if (!window.confirm(lang === 'ar' ? `حذف ${selectedArr.length} عناصر محددة (وإيقاف أي تحميلات نشطة بينها)؟` : `Delete ${selectedArr.length} selected items (stopping any active ones)?`)) {
+                    return;
+                  }
+                  void runControl(null, () => window.mzApi.bulkAction(selectedArr, 'delete', false));
                   setSelectedTaskIds(new Set());
                 }}
               >
@@ -1196,11 +1256,12 @@ export default function App() {
                         </button>
                       </>
                     )}
-                    {(task.status === 'downloading' || task.status === 'queued') && (
+                    {(task.status === 'downloading' || task.status === 'queued' || task.status === 'merging') && (
                       <button
                         className="btn-icon"
+                        disabled={busyTaskIds.has(task.id)}
                         title={t(lang, 'btnPause')}
-                        onClick={() => window.mzApi.pauseTask(task.id)}
+                        onClick={() => void runControl(task.id, () => window.mzApi.pauseTask(task.id))}
                       >
                         <Pause size={16} />
                       </button>
@@ -1208,8 +1269,9 @@ export default function App() {
                     {task.status === 'paused' && (
                       <button
                         className="btn-icon"
+                        disabled={busyTaskIds.has(task.id)}
                         title={t(lang, 'btnResume')}
-                        onClick={() => window.mzApi.resumeTask(task.id)}
+                        onClick={() => void runControl(task.id, () => window.mzApi.resumeTask(task.id))}
                       >
                         <Play size={16} />
                       </button>
@@ -1217,19 +1279,22 @@ export default function App() {
                     {(task.status === 'failed' || task.status === 'cancelled') && (
                       <button
                         className="btn-icon"
+                        disabled={busyTaskIds.has(task.id)}
                         title={t(lang, 'btnRetry')}
-                        onClick={() => window.mzApi.retryTask(task.id)}
+                        onClick={() => void runControl(task.id, () => window.mzApi.retryTask(task.id))}
                       >
                         <RefreshCw size={16} />
                       </button>
                     )}
                     {(task.status === 'downloading' ||
                       task.status === 'queued' ||
-                      task.status === 'paused') && (
+                      task.status === 'paused' ||
+                      task.status === 'merging') && (
                       <button
                         className="btn-icon"
+                        disabled={busyTaskIds.has(task.id)}
                         title={t(lang, 'btnCancel')}
-                        onClick={() => window.mzApi.cancelTask(task.id)}
+                        onClick={() => void runControl(task.id, () => window.mzApi.cancelTask(task.id, true))}
                       >
                         <X size={16} />
                       </button>
@@ -1253,6 +1318,7 @@ export default function App() {
                     )}
                     <button
                       className="btn-icon"
+                      disabled={busyTaskIds.has(task.id)}
                       title={t(lang, 'btnRemove')}
                       onClick={() => {
                         if (task.status === 'completed' && task.outputPath) {
@@ -1261,9 +1327,21 @@ export default function App() {
                               ? 'هل تريد أيضاً حذف الملف المحمّل من القرص؟\nاضغط OK لحذف الملف من القرص، أو Cancel لإزالة العنصر من القائمة فقط.'
                               : 'Also delete the downloaded file from disk?\nClick OK to delete the file, or Cancel to remove from list only.'
                           );
-                          window.mzApi.removeTask(task.id, delDisk);
+                          void runControl(task.id, () => window.mzApi.removeTask(task.id, delDisk));
+                        } else if (
+                          task.status === 'downloading' ||
+                          task.status === 'merging' ||
+                          task.status === 'queued'
+                        ) {
+                          const ok = window.confirm(
+                            lang === 'ar'
+                              ? 'هل تريد إيقاف هذا التحميل النشط وحذفه مع الملفات المؤقتة؟'
+                              : 'Stop this active download and delete it along with its partial files?'
+                          );
+                          if (!ok) return;
+                          void runControl(task.id, () => window.mzApi.removeTask(task.id, false));
                         } else {
-                          window.mzApi.removeTask(task.id, false);
+                          void runControl(task.id, () => window.mzApi.removeTask(task.id, false));
                         }
                       }}
                     >

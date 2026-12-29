@@ -90,6 +90,7 @@ export interface MzApi {
   confirmDialogDownload: (dialogId: string, req: DownloadRequest) => Promise<DownloadTask>;
 
   onTaskUpdated: (cb: (task: DownloadTask) => void) => () => void;
+  onTaskRemoved: (cb: (id: string) => void) => () => void;
   onTasksChanged: (cb: (tasks: DownloadTask[]) => void) => () => void;
   onHistoryUpdated: (cb: (history: HistoryEntry[]) => void) => () => void;
   onSettingsUpdated: (cb: (settings: AppSettings) => void) => () => void;

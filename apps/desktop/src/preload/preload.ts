@@ -83,6 +83,11 @@ contextBridge.exposeInMainWorld('mzApi', {
     ipcRenderer.on('mz:task-updated', handler);
     return () => ipcRenderer.removeListener('mz:task-updated', handler);
   },
+  onTaskRemoved: (cb: (id: string) => void) => {
+    const handler = (_e: unknown, id: string) => cb(id);
+    ipcRenderer.on('mz:task-removed', handler);
+    return () => ipcRenderer.removeListener('mz:task-removed', handler);
+  },
   onTasksChanged: (cb: (tasks: DownloadTask[]) => void) => {
     const handler = (_e: unknown, tasks: DownloadTask[]) => cb(tasks);
     ipcRenderer.on('mz:tasks-changed', handler);

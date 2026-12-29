@@ -424,8 +424,19 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 		cancel()
 		return
 	}
-	m.activeJobs[task.ID] = &activeJob{cancel: cancel, deletePartialOnCancel: delFlag}
+	thisJob := &activeJob{cancel: cancel, deletePartialOnCancel: delFlag}
+	m.activeJobs[task.ID] = thisJob
 	m.mu.Unlock()
+
+	isStillCurrent := func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		m.mu.Lock()
+		cur := m.activeJobs[task.ID]
+		m.mu.Unlock()
+		return cur == thisJob
+	}
 
 	settings := m.store.GetSettings()
 	task.Status = "downloading"
@@ -447,9 +458,15 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 	var lastPersist time.Time
 	var muTask sync.Mutex
 
-	updateProgress := func(downloaded, total int64, speed float64, eta int, stage string, conns int) {
+	updateProgress := func(downloaded, total int64, totalApprox bool, speed float64, eta int, stage string, conns int) {
+		if !isStillCurrent() {
+			return
+		}
 		muTask.Lock()
 		defer muTask.Unlock()
+		if !isStillCurrent() {
+			return
+		}
 		now := time.Now()
 		elapsed := baseElapsed + int(now.Sub(startWall).Seconds())
 		if elapsed < 1 {
@@ -460,23 +477,15 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 		}
 		if total > 0 {
 			task.TotalBytes = total
+			task.TotalIsApproximate = totalApprox
+		} else if total == 0 && task.Mode != "direct" {
+			task.TotalBytes = 0
+			task.TotalIsApproximate = false
 		}
-		if task.TotalBytes > 0 && task.DownloadedBytes > 0 {
-			pct := float64(task.DownloadedBytes) / float64(task.TotalBytes) * 100.0
-			if pct > 99.9 {
-				pct = 99.9
-			}
-			task.Progress = pct
-		}
-		if speed > 0 {
-			task.SpeedBytesPerSec = speed
-		}
-		task.AverageSpeedBytesPerSec = float64(task.DownloadedBytes) / float64(elapsed)
-		task.ElapsedSeconds = elapsed
-		if eta > 0 {
-			task.EtaSeconds = eta
-		} else if task.SpeedBytesPerSec > 0 && task.TotalBytes > task.DownloadedBytes {
-			task.EtaSeconds = int(float64(task.TotalBytes-task.DownloadedBytes) / task.SpeedBytesPerSec)
+		// Invariant: downloaded can never exceed total when total is known
+		if task.TotalBytes > 0 && task.DownloadedBytes > task.TotalBytes {
+			task.TotalBytes = task.DownloadedBytes
+			task.TotalIsApproximate = true
 		}
 		if stage != "" {
 			task.Stage = stage
@@ -486,16 +495,52 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 				task.Status = "downloading"
 			}
 		}
+		if task.Status == "merging" {
+			task.SpeedBytesPerSec = 0
+			task.EtaSeconds = 0
+			if task.TotalBytes > 0 && task.DownloadedBytes > 0 {
+				task.Progress = 99.5
+			}
+		} else {
+			if task.TotalBytes > 0 && task.DownloadedBytes > 0 {
+				pct := float64(task.DownloadedBytes) / float64(task.TotalBytes) * 100.0
+				if pct > 99.0 {
+					pct = 99.0
+				}
+				task.Progress = pct
+			} else {
+				task.Progress = 0
+			}
+			if speed >= 0 {
+				task.SpeedBytesPerSec = speed
+			}
+			if task.TotalBytes > task.DownloadedBytes && task.SpeedBytesPerSec > 0 {
+				task.EtaSeconds = int(float64(task.TotalBytes-task.DownloadedBytes) / task.SpeedBytesPerSec)
+				if task.EtaSeconds < 1 {
+					task.EtaSeconds = 1
+				}
+			} else if eta > 0 && task.TotalBytes > 0 {
+				task.EtaSeconds = eta
+			} else {
+				task.EtaSeconds = 0
+			}
+		}
+		task.AverageSpeedBytesPerSec = float64(task.DownloadedBytes) / float64(elapsed)
+		task.ElapsedSeconds = elapsed
 		if conns > 0 {
 			task.Connections = conns
 		}
 
-		// Throttle SSE broadcasts to ~120ms (smooth for the eye, ~0% CPU)
-		if now.Sub(lastEmit) >= 120*time.Millisecond {
+		// Throttle SSE broadcasts to ~150ms (smooth for the eye, ~0% CPU); emit immediately on stage change
+		forceEmit := stage == "merging" || stage == "converting"
+		if forceEmit || now.Sub(lastEmit) >= 150*time.Millisecond {
 			lastEmit = now
-			persist := now.Sub(lastPersist) >= 2*time.Second
+			persist := forceEmit || now.Sub(lastPersist) >= 2*time.Second
 			if persist {
 				lastPersist = now
+			}
+			if !isStillCurrent() {
+				return
 			}
 			m.store.UpdateTask(task, persist)
 			m.Broadcast("task-updated", task)
@@ -504,12 +549,17 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 
 	finishJob := func() {
 		m.mu.Lock()
-		delete(m.activeJobs, task.ID)
+		if cur, ok := m.activeJobs[task.ID]; ok && cur == thisJob {
+			delete(m.activeJobs, task.ID)
+		}
 		m.mu.Unlock()
 		go m.ProcessQueue()
 	}
 
 	onComplete := func(outputPath string, totalBytes int64) {
+		if !isStillCurrent() {
+			return
+		}
 		muTask.Lock()
 		elapsed := baseElapsed + int(time.Since(startWall).Seconds())
 		if elapsed < 1 {
@@ -524,6 +574,7 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 		}
 		task.DownloadedBytes = totalBytes
 		task.TotalBytes = totalBytes
+		task.TotalIsApproximate = false
 		task.SpeedBytesPerSec = 0
 		task.ElapsedSeconds = elapsed
 		task.AverageSpeedBytesPerSec = float64(totalBytes) / float64(elapsed)
@@ -568,6 +619,9 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 	}
 
 	onFail := func(ferr *FriendlyError) {
+		if !isStillCurrent() {
+			return
+		}
 		muTask.Lock()
 		task.Status = "failed"
 		task.SpeedBytesPerSec = 0
@@ -586,7 +640,7 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 		if task.Mode == "direct" {
 			runDirectDownload(ctx, task, settings.ConnectionsPerFile, settings.SpeedLimitKBps, delFlag, DirectCallbacks{
 				OnProgress: func(downloaded, total int64, speed float64, connections int) {
-					updateProgress(downloaded, total, speed, 0, "direct", connections)
+					updateProgress(downloaded, total, false, speed, 0, "direct", connections)
 				},
 				OnComplete: onComplete,
 				OnError: func(err error) {
@@ -595,8 +649,8 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 			})
 		} else {
 			m.ytdlp.StartMediaDownload(ctx, task, settings.SpeedLimitKBps, delFlag, MediaDownloadCallbacks{
-				OnProgress: func(downloaded, total int64, speed float64, eta int, stage string) {
-					updateProgress(downloaded, total, speed, eta, stage, 4)
+				OnProgress: func(downloaded, total int64, totalApprox bool, speed float64, eta int, stage string) {
+					updateProgress(downloaded, total, totalApprox, speed, eta, stage, 4)
 				},
 				OnComplete: onComplete,
 				OnError:    onFail,
@@ -666,6 +720,12 @@ func (m *DownloadManager) CancelTask(id string, deletePartial bool) bool {
 	task.SpeedBytesPerSec = 0
 	task.EtaSeconds = 0
 	m.store.UpdateTask(task, true)
+	if deletePartial {
+		go func(t DownloadTask) {
+			time.Sleep(350 * time.Millisecond)
+			cleanupTaskPartials(t)
+		}(task)
+	}
 	m.Broadcast("task-updated", task)
 	m.Broadcast("tasks-changed", m.store.GetTasks())
 	m.ProcessQueue()
@@ -685,9 +745,14 @@ func (m *DownloadManager) RemoveTask(id string, deleteFile bool) bool {
 	if !ok {
 		return false
 	}
-	if deleteFile && removed.OutputPath != "" {
-		_ = os.Remove(removed.OutputPath)
-	}
+	go func(t DownloadTask, delFinal bool) {
+		time.Sleep(350 * time.Millisecond)
+		cleanupTaskPartials(t)
+		if delFinal && t.OutputPath != "" {
+			_ = os.Remove(t.OutputPath)
+		}
+	}(removed, deleteFile)
+	m.Broadcast("task-removed", map[string]string{"id": id})
 	m.Broadcast("tasks-changed", m.store.GetTasks())
 	m.ProcessQueue()
 	return true
@@ -717,7 +782,7 @@ func (m *DownloadManager) ResumeAll() {
 
 func (m *DownloadManager) CancelAll(deletePartial bool) {
 	for _, t := range m.store.GetTasks() {
-		if t.Status == "downloading" || t.Status == "queued" || t.Status == "paused" {
+		if t.Status == "downloading" || t.Status == "queued" || t.Status == "paused" || t.Status == "merging" {
 			m.CancelTask(t.ID, deletePartial)
 		}
 	}

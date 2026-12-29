@@ -4,88 +4,136 @@ import type { DownloadTask } from '@mz/shared';
 export interface SmoothDisplayMetrics {
   downloadedBytes: number;
   totalBytes: number;
+  totalIsApproximate: boolean;
   progress: number;
   speedBytesPerSec: number;
   etaSeconds: number;
 }
 
 /**
- * Smoothly interpolates displayed download bytes between real backend measurements
- * every 60ms while actively downloading:
- * - Never runs far ahead of real downloaded bytes
- * - Never exceeds 99.5% before real disk-verified completion
- * - Never jumps backwards (monotonic)
- * - Stops advancing if stalled (>2.5s without real bytes)
- * - Zero CPU when paused/completed/idle
+ * Honest smooth progress display:
+ * - Never fabricates bytes ahead of real downloadedBytes reported by the service
+ * - Never allows downloadedBytes > totalBytes
+ * - Caps percent at 99.0% while downloading, 99.5% while merging/converting, and 100% ONLY when completed
+ * - Freezes/snaps immediately on pause, cancel, fail, or complete
  */
 export function useSmoothProgress(task: DownloadTask | null): SmoothDisplayMetrics {
-  const realRef = useRef({
+  const targetRef = useRef({
     bytes: 0,
     total: 0,
+    approx: false,
     speed: 0,
     eta: 0,
-    lastRealTs: Date.now(),
     status: '' as string,
   });
   const displayedBytesRef = useRef(0);
 
-  const [display, setDisplay] = useState<SmoothDisplayMetrics>(() => ({
-    downloadedBytes: task?.downloadedBytes || 0,
-    totalBytes: task?.totalBytes || 0,
-    progress: task?.progress || 0,
-    speedBytesPerSec: task?.speedBytesPerSec || 0,
-    etaSeconds: task?.etaSeconds || 0,
-  }));
+  const computeSnapshot = (
+    dlBytes: number,
+    totBytes: number,
+    approx: boolean,
+    speed: number,
+    eta: number,
+    status: string,
+    rawProgress: number
+  ): SmoothDisplayMetrics => {
+    const safeTotal = totBytes > 0 ? Math.max(totBytes, dlBytes) : 0;
+    const safeDl = safeTotal > 0 ? Math.min(dlBytes, safeTotal) : dlBytes;
+    let pct = 0;
+    if (status === 'completed') {
+      pct = 100;
+    } else if (status === 'merging') {
+      pct = safeTotal > 0 ? 99.5 : Math.min(99.5, rawProgress || 99.5);
+    } else if (safeTotal > 0 && safeDl > 0) {
+      pct = Math.min(99.0, (safeDl / safeTotal) * 100);
+    } else if (status === 'paused' || status === 'cancelled' || status === 'failed') {
+      pct = Math.min(99.0, rawProgress || 0);
+    }
+
+    let safeEta = 0;
+    if (status === 'downloading' && safeTotal > safeDl && speed > 0) {
+      safeEta = Math.max(1, Math.round((safeTotal - safeDl) / speed));
+    } else if (status === 'downloading' && safeTotal > 0 && eta > 0) {
+      safeEta = eta;
+    }
+
+    return {
+      downloadedBytes: safeDl,
+      totalBytes: safeTotal,
+      totalIsApproximate: approx,
+      progress: pct,
+      speedBytesPerSec: status === 'downloading' ? speed : 0,
+      etaSeconds: safeEta,
+    };
+  };
+
+  const [display, setDisplay] = useState<SmoothDisplayMetrics>(() =>
+    computeSnapshot(
+      task?.downloadedBytes || 0,
+      task?.totalBytes || 0,
+      Boolean(task?.totalIsApproximate),
+      task?.speedBytesPerSec || 0,
+      task?.etaSeconds || 0,
+      task?.status || '',
+      task?.progress || 0
+    )
+  );
 
   useEffect(() => {
     if (!task) return;
-    const prev = realRef.current;
-    const incomingBytes = task.downloadedBytes || 0;
-    const incomingTotal = task.totalBytes || 0;
-    const incomingSpeed = task.speedBytesPerSec || 0;
+    const incomingBytes = Math.max(0, task.downloadedBytes || 0);
+    const incomingTotal = Math.max(0, task.totalBytes || 0);
+    const incomingApprox = Boolean(task.totalIsApproximate);
+    const incomingSpeed = Math.max(0, task.speedBytesPerSec || 0);
+    const incomingEta = Math.max(0, task.etaSeconds || 0);
 
-    if (incomingBytes > prev.bytes || task.status !== prev.status) {
-      prev.lastRealTs = Date.now();
-    }
-    prev.bytes = incomingBytes;
-    prev.total = incomingTotal;
-    prev.speed = incomingSpeed;
-    prev.eta = task.etaSeconds || 0;
-    prev.status = task.status;
+    targetRef.current = {
+      bytes: incomingBytes,
+      total: incomingTotal,
+      approx: incomingApprox,
+      speed: incomingSpeed,
+      eta: incomingEta,
+      status: task.status,
+    };
 
-    if (task.status !== 'downloading') {
+    // Snap immediately when not actively downloading or when real bytes dropped (e.g. retry)
+    if (task.status !== 'downloading' || incomingBytes < displayedBytesRef.current) {
       displayedBytesRef.current = incomingBytes;
-      setDisplay({
-        downloadedBytes: incomingBytes,
-        totalBytes: incomingTotal,
-        progress: task.progress || 0,
-        speedBytesPerSec: incomingSpeed,
-        etaSeconds: task.etaSeconds || 0,
-      });
+      setDisplay(
+        computeSnapshot(
+          incomingBytes,
+          incomingTotal,
+          incomingApprox,
+          incomingSpeed,
+          incomingEta,
+          task.status,
+          task.progress || 0
+        )
+      );
       return;
     }
 
-    // Never jump backwards; if real bytes caught up or passed displayed, catch up smoothly
-    if (incomingBytes > displayedBytesRef.current) {
+    // Never exceed real downloadedBytes
+    if (displayedBytesRef.current > incomingBytes) {
       displayedBytesRef.current = incomingBytes;
     }
-    const pct =
-      incomingTotal > 0 ? Math.min(99.5, (displayedBytesRef.current / incomingTotal) * 100) : 0;
-    setDisplay({
-      downloadedBytes: displayedBytesRef.current,
-      totalBytes: incomingTotal,
-      progress: pct,
-      speedBytesPerSec: incomingSpeed,
-      etaSeconds:
-        incomingSpeed > 0 && incomingTotal > displayedBytesRef.current
-          ? Math.max(1, Math.round((incomingTotal - displayedBytesRef.current) / incomingSpeed))
-          : task.etaSeconds || 0,
-    });
+    setDisplay(
+      computeSnapshot(
+        displayedBytesRef.current,
+        incomingTotal,
+        incomingApprox,
+        incomingSpeed,
+        incomingEta,
+        task.status,
+        task.progress || 0
+      )
+    );
   }, [
     task?.id,
     task?.status,
     task?.downloadedBytes,
     task?.totalBytes,
+    task?.totalIsApproximate,
     task?.speedBytesPerSec,
     task?.progress,
     task?.etaSeconds,
@@ -94,42 +142,31 @@ export function useSmoothProgress(task: DownloadTask | null): SmoothDisplayMetri
   useEffect(() => {
     if (!task || task.status !== 'downloading') return;
 
-    let lastTick = Date.now();
     const timer = setInterval(() => {
-      const now = Date.now();
-      const dt = Math.min(0.25, Math.max(0.02, (now - lastTick) / 1000));
-      lastTick = now;
-
-      const r = realRef.current;
+      const r = targetRef.current;
       if (r.status !== 'downloading') return;
-      if (r.speed <= 0) return;
-
-      // Stall guard: stop advancing if no real progress arrived in the last 2.5 seconds
-      if (now - r.lastRealTs > 2500) return;
-
-      const maxAhead = Math.max(256 * 1024, r.speed * 1.15);
-      const ceilingByReal = r.bytes + maxAhead;
-      const ceilingByTotal = r.total > 0 ? Math.floor(r.total * 0.995) : Infinity;
-      const cap = Math.min(ceilingByReal, ceilingByTotal);
-
-      let nextBytes = displayedBytesRef.current + r.speed * dt;
-      if (nextBytes > cap) nextBytes = Math.max(displayedBytesRef.current, cap);
-      if (r.bytes > nextBytes) nextBytes = r.bytes;
-
-      displayedBytesRef.current = Math.round(nextBytes);
-      const pct = r.total > 0 ? Math.min(99.5, (displayedBytesRef.current / r.total) * 100) : 0;
-      const eta =
-        r.speed > 0 && r.total > displayedBytesRef.current
-          ? Math.max(1, Math.round((r.total - displayedBytesRef.current) / r.speed))
-          : r.eta;
-
-      setDisplay({
-        downloadedBytes: displayedBytesRef.current,
-        totalBytes: r.total,
-        progress: pct,
-        speedBytesPerSec: r.speed,
-        etaSeconds: eta,
-      });
+      const diff = r.bytes - displayedBytesRef.current;
+      if (diff <= 0) {
+        if (displayedBytesRef.current !== r.bytes) {
+          displayedBytesRef.current = r.bytes;
+          setDisplay(computeSnapshot(r.bytes, r.total, r.approx, r.speed, r.eta, r.status, 0));
+        }
+        return;
+      }
+      // Ease smoothly ONLY toward the real downloadedBytes (never past r.bytes!)
+      const step = diff < 4096 ? diff : Math.ceil(diff * 0.35);
+      displayedBytesRef.current = Math.min(r.bytes, displayedBytesRef.current + step);
+      setDisplay(
+        computeSnapshot(
+          displayedBytesRef.current,
+          r.total,
+          r.approx,
+          r.speed,
+          r.eta,
+          r.status,
+          0
+        )
+      );
     }, 60);
 
     return () => clearInterval(timer);

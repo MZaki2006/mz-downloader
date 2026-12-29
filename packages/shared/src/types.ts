@@ -150,6 +150,7 @@ export interface DownloadTask {
   progress: number;          // 0..100
   downloadedBytes: number;
   totalBytes: number;
+  totalIsApproximate?: boolean;
   speedBytesPerSec: number;
   averageSpeedBytesPerSec?: number;
   elapsedSeconds?: number;

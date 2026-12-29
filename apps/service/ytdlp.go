@@ -456,9 +456,66 @@ func (e *YtDlpEngine) AnalyzeUrl(ctx context.Context, rawURL string) (*MediaAnal
 }
 
 type MediaDownloadCallbacks struct {
-	OnProgress func(downloaded, total int64, speed float64, eta int, stage string)
+	OnProgress func(downloaded, total int64, totalApprox bool, speed float64, eta int, stage string)
 	OnComplete func(outputPath string, totalBytes int64)
 	OnError    func(err *FriendlyError)
+}
+
+type ytStreamProgress struct {
+	downloaded int64
+	total      int64
+	approx     bool
+	kind       string
+}
+
+func parseYtInt(s string) int64 {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "NA" || s == "None" {
+		return 0
+	}
+	if v, err := strconv.ParseInt(s, 10, 64); err == nil && v > 0 {
+		return v
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil && f > 0 {
+		return int64(math.Round(f))
+	}
+	return 0
+}
+
+func parseYtFloat(s string) float64 {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "NA" || s == "None" {
+		return 0
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil && f > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		return f
+	}
+	return 0
+}
+
+func estimateStreamSize(fs, fsApprox int64, tbrKbps, durationSec float64) (int64, bool) {
+	if fs > 0 {
+		return fs, false
+	}
+	if fsApprox > 0 {
+		return fsApprox, true
+	}
+	if tbrKbps > 0 && durationSec > 0 {
+		est := int64(math.Round((tbrKbps * 1000.0 / 8.0) * durationSec))
+		if est > 0 {
+			return est, true
+		}
+	}
+	return 0, true
+}
+
+func isSidecarFile(filename string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
+	switch ext {
+	case ".webp", ".jpg", ".jpeg", ".png", ".gif", ".vtt", ".srt", ".ass", ".lrc", ".json", ".description":
+		return true
+	}
+	return false
 }
 
 func (e *YtDlpEngine) StartMediaDownload(
@@ -480,32 +537,28 @@ func (e *YtDlpEngine) StartMediaDownload(
 	}
 
 	runAttempt := func(attempt int) (string, int64, string, bool) {
+		if ctx.Err() != nil {
+			return "", 0, "", false
+		}
 		outTemplate := filepath.Join(task.DestinationDir, baseName+".%(ext)s")
 		args := append([]string{}, e.nodeRuntimeArg...)
 		args = append(args,
+			"--no-simulate",
 			"--newline",
 			"--progress",
 			"--no-quiet",
-			"--progress-delta", "0.1",
-			"--progress-template", "download:MZ_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
+			"--progress-delta", "0.25",
+			"--print", "before_dl:MZ_META|%(duration)s|%(filesize)s|%(filesize_approx)s|%(tbr)s|%(requested_formats.0.format_id)s|%(requested_formats.0.filesize)s|%(requested_formats.0.filesize_approx)s|%(requested_formats.0.tbr)s|%(requested_formats.1.format_id)s|%(requested_formats.1.filesize)s|%(requested_formats.1.filesize_approx)s|%(requested_formats.1.tbr)s",
+			"--progress-template", "download:MZ_PROG|%(info.format_id)s|%(progress.filename)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.vcodec)s|%(info.acodec)s",
 			"--print", "after_move:MZ_FINAL_PATH:%(filepath)s",
 			"--ffmpeg-location", e.paths.BinDir,
 			"--continue",
-			"--no-part",
 			"--no-playlist",
 			"--retries", "5",
 			"--fragment-retries", "5",
 			"--concurrent-fragments", "4",
 			"-o", outTemplate,
 		)
-		// Actually keep .part files so pause/resume works cleanly! Remove --no-part:
-		filtered := make([]string, 0, len(args))
-		for _, a := range args {
-			if a != "--no-part" {
-				filtered = append(filtered, a)
-			}
-		}
-		args = filtered
 
 		if speedLimitKBps > 0 {
 			args = append(args, "--limit-rate", fmt.Sprintf("%dK", speedLimitKBps))
@@ -539,7 +592,7 @@ func (e *YtDlpEngine) StartMediaDownload(
 		}
 		args = append(args, task.URL)
 
-		cmd := exec.CommandContext(ctx, e.paths.YtdlpPath, args...)
+		cmd := exec.Command(e.paths.YtdlpPath, args...)
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		cmd.Env = append(os.Environ(), "PYTHONIOENCODING=utf-8")
 
@@ -556,50 +609,56 @@ func (e *YtDlpEngine) StartMediaDownload(
 			return "", 0, err.Error(), false
 		}
 
+		// Watch context cancellation and kill the ENTIRE Windows process tree (yt-dlp bootloader + child + ffmpeg)
+		procDone := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				if cmd.Process != nil {
+					killProcessTree(cmd.Process.Pid)
+				}
+			case <-procDone:
+			}
+		}()
+
 		var finalPath string
 		var stderrLines []string
-		var lastDownloaded atomic.Int64
-		var lastTotal atomic.Int64
-		if task.TotalBytes > 0 {
-			lastTotal.Store(task.TotalBytes)
-		}
+		streams := map[string]*ytStreamProgress{}
 		stage := "video"
 		if task.Mode == "audio" {
 			stage = "audio"
 		}
 
-		// Background .part file size poller every 150ms for smooth byte progress between yt-dlp lines
-		pollDone := make(chan struct{})
-		go func() {
-			t := time.NewTicker(150 * time.Millisecond)
-			defer t.Stop()
-			for {
-				select {
-				case <-pollDone:
-					return
-				case <-t.C:
-					entries, err := os.ReadDir(task.DestinationDir)
-					if err != nil {
-						continue
-					}
-					var partSum int64
-					for _, de := range entries {
-						name := de.Name()
-						if strings.HasSuffix(name, ".part") && (baseName == "%(title).110B" || strings.HasPrefix(name, baseName)) {
-							if info, err := de.Info(); err == nil {
-								partSum += info.Size()
-							}
-						}
-					}
-					if partSum > lastDownloaded.Load() {
-						lastDownloaded.Store(partSum)
-						if cb.OnProgress != nil {
-							cb.OnProgress(partSum, lastTotal.Load(), 0, 0, stage)
-						}
+		computeCombined := func() (int64, int64, bool) {
+			var sumDl int64
+			var sumTot int64
+			allHaveTotal := len(streams) > 0
+			anyApprox := false
+			for _, st := range streams {
+				sumDl += st.downloaded
+				if st.total <= 0 {
+					allHaveTotal = false
+				} else {
+					sumTot += st.total
+					if st.approx {
+						anyApprox = true
 					}
 				}
 			}
-		}()
+			if !allHaveTotal {
+				if task.TotalBytes > 0 && task.TotalBytes >= sumDl {
+					sumTot = task.TotalBytes
+					anyApprox = true
+				} else {
+					sumTot = 0
+					anyApprox = true
+				}
+			} else if sumTot < sumDl {
+				sumTot = sumDl
+				anyApprox = true
+			}
+			return sumDl, sumTot, anyApprox
+		}
 
 		// Read stderr concurrently
 		stderrDone := make(chan struct{})
@@ -622,64 +681,153 @@ func (e *YtDlpEngine) StartMediaDownload(
 		sc := bufio.NewScanner(stdoutPipe)
 		sc.Buffer(make([]byte, 64*1024), 512*1024)
 		for sc.Scan() {
+			if ctx.Err() != nil {
+				break
+			}
 			line := strings.TrimSpace(sc.Text())
 			if strings.HasPrefix(line, "MZ_FINAL_PATH:") {
 				finalPath = strings.TrimSpace(strings.TrimPrefix(line, "MZ_FINAL_PATH:"))
 				continue
 			}
-			if strings.HasPrefix(line, "[Merger]") || strings.Contains(line, "Merging formats") {
-				stage = "merging"
-				if cb.OnProgress != nil {
-					cb.OnProgress(lastDownloaded.Load(), lastTotal.Load(), 0, 0, "merging")
+			if strings.HasPrefix(line, "MZ_META|") {
+				parts := strings.Split(line, "|")
+				if len(parts) >= 13 {
+					dur := parseYtFloat(parts[1])
+					if dur <= 0 {
+						dur = task.Duration
+					}
+					topFs := parseYtInt(parts[2])
+					topApprox := parseYtInt(parts[3])
+					topTbr := parseYtFloat(parts[4])
+
+					id0 := strings.TrimSpace(parts[5])
+					fs0 := parseYtInt(parts[6])
+					approx0 := parseYtInt(parts[7])
+					tbr0 := parseYtFloat(parts[8])
+
+					id1 := strings.TrimSpace(parts[9])
+					fs1 := parseYtInt(parts[10])
+					approx1 := parseYtInt(parts[11])
+					tbr1 := parseYtFloat(parts[12])
+
+					if id0 != "" && id0 != "NA" && id0 != "None" {
+						sz0, ap0 := estimateStreamSize(fs0, approx0, tbr0, dur)
+						k0 := "video"
+						if task.Mode == "audio" {
+							k0 = "audio"
+						}
+						streams[id0] = &ytStreamProgress{total: sz0, approx: ap0, kind: k0}
+						if id1 != "" && id1 != "NA" && id1 != "None" && id1 != id0 {
+							sz1, ap1 := estimateStreamSize(fs1, approx1, tbr1, dur)
+							streams[id1] = &ytStreamProgress{total: sz1, approx: ap1, kind: "audio"}
+						}
+					} else {
+						sz, ap := estimateStreamSize(topFs, topApprox, topTbr, dur)
+						if sz > 0 {
+							streams["_single"] = &ytStreamProgress{total: sz, approx: ap, kind: stage}
+						}
+					}
+					dl, tot, ap := computeCombined()
+					if tot > 0 && cb.OnProgress != nil {
+						cb.OnProgress(dl, tot, ap, 0, 0, stage)
+					}
 				}
 				continue
 			}
-			if strings.HasPrefix(line, "[ExtractAudio]") || strings.Contains(line, "Destination:") && strings.HasSuffix(line, ".mp3") {
+			if strings.HasPrefix(line, "[Merger]") || strings.Contains(line, "Merging formats") {
+				stage = "merging"
+				dl, tot, ap := computeCombined()
+				if cb.OnProgress != nil {
+					cb.OnProgress(dl, tot, ap, 0, 0, "merging")
+				}
+				continue
+			}
+			if strings.HasPrefix(line, "[ExtractAudio]") || (strings.Contains(line, "Destination:") && strings.HasSuffix(strings.ToLower(line), ".mp3")) {
 				if task.Mode == "audio" {
 					stage = "converting"
+					dl, tot, ap := computeCombined()
 					if cb.OnProgress != nil {
-						cb.OnProgress(lastDownloaded.Load(), lastTotal.Load(), 0, 0, "converting")
+						cb.OnProgress(dl, tot, ap, 0, 0, "converting")
 					}
 				}
 				continue
 			}
 			if strings.HasPrefix(line, "MZ_PROG|") {
 				parts := strings.Split(line, "|")
-				if len(parts) >= 6 {
-					dl, _ := strconv.ParseInt(parts[1], 10, 64)
-					tot, _ := strconv.ParseInt(parts[2], 10, 64)
-					est, _ := strconv.ParseInt(parts[3], 10, 64)
-					spd, _ := strconv.ParseFloat(parts[4], 64)
-					etaF, _ := strconv.ParseFloat(parts[5], 64)
-					if tot <= 0 {
-						tot = est
+				if len(parts) >= 10 {
+					fmtID := strings.TrimSpace(parts[1])
+					progFile := strings.TrimSpace(parts[2])
+					if isSidecarFile(progFile) {
+						continue
+					}
+					dl := parseYtInt(parts[3])
+					tot := parseYtInt(parts[4])
+					est := parseYtInt(parts[5])
+					spd := parseYtFloat(parts[6])
+					vcodec := strings.ToLower(strings.TrimSpace(parts[8]))
+					acodec := strings.ToLower(strings.TrimSpace(parts[9]))
+
+					key := fmtID
+					if key == "" || key == "NA" || key == "None" {
+						if progFile != "" && progFile != "NA" {
+							key = filepath.Base(progFile)
+						} else {
+							key = "_single"
+						}
+					}
+					// If we pre-registered "_single" and now have a real format_id, migrate it cleanly
+					if key != "_single" && len(streams) == 1 {
+						if single, ok := streams["_single"]; ok {
+							streams[key] = single
+							delete(streams, "_single")
+						}
+					}
+
+					streamKind := "video"
+					if task.Mode == "audio" || (vcodec == "none" && acodec != "" && acodec != "none") {
+						streamKind = "audio"
+					}
+					stage = streamKind
+
+					st, ok := streams[key]
+					if !ok {
+						st = &ytStreamProgress{kind: streamKind}
+						streams[key] = st
+					}
+					if dl > st.downloaded {
+						st.downloaded = dl
 					}
 					if tot > 0 {
-						lastTotal.Store(tot)
+						st.total = tot
+						st.approx = false
+					} else if est > 0 && st.total <= 0 {
+						st.total = est
+						st.approx = true
 					}
-					if dl > 0 {
-						lastDownloaded.Store(dl)
+					if st.total > 0 && st.downloaded > st.total {
+						st.total = st.downloaded
+						st.approx = true
+					}
+
+					sumDl, sumTot, anyApprox := computeCombined()
+					etaSec := 0
+					if sumTot > sumDl && spd > 0 {
+						etaSec = int(math.Round(float64(sumTot-sumDl) / spd))
 					}
 					if cb.OnProgress != nil {
-						cb.OnProgress(lastDownloaded.Load(), lastTotal.Load(), spd, int(math.Round(etaF)), stage)
+						cb.OnProgress(sumDl, sumTot, anyApprox, spd, etaSec, stage)
 					}
 				}
 			}
 		}
 
 		waitErr := cmd.Wait()
-		close(pollDone)
+		close(procDone)
 		<-stderrDone
 
 		if ctx.Err() != nil {
-			if deletePartialOnCancel.Load() && baseName != "%(title).110B" {
-				if entries, err := os.ReadDir(task.DestinationDir); err == nil {
-					for _, de := range entries {
-						if strings.HasPrefix(de.Name(), baseName) && (strings.HasSuffix(de.Name(), ".part") || strings.Contains(de.Name(), ".f")) {
-							_ = os.Remove(filepath.Join(task.DestinationDir, de.Name()))
-						}
-					}
-				}
+			if deletePartialOnCancel.Load() {
+				cleanupTaskPartials(task)
 			}
 			return "", 0, "", false
 		}

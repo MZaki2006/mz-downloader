@@ -51,7 +51,7 @@ export class LocalBridgeServer {
           sendJson(200, {
             ok: true,
             app: 'MZ Downloader',
-            version: '1.0.1',
+            version: '1.0.2',
             language: currentSettings.language,
             interceptBrowserDownloads: currentSettings.interceptBrowserDownloads,
             pdfAutoDetect: currentSettings.pdfAutoDetect !== false,
