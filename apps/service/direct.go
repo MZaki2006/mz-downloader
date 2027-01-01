@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
@@ -89,9 +90,56 @@ func defaultDirectDownloadOptions(store HostProfileStore) DirectDownloadOptions 
 		},
 		IdleReadTimeout:  30 * time.Second,
 		SupervisorTick:   180 * time.Millisecond,
-		MetaSaveInterval: 1500 * time.Millisecond,
+		MetaSaveInterval: 3 * time.Second,
 		HostStore:        store,
 	}
+}
+
+const (
+	writeCoalesceBytes      = 1024 * 1024 // 1 MB coalesced disk writes
+	firstFlushBytes         = 64 * 1024   // 64 KB fast first flush so progress moves immediately
+	writeQueueDepth         = 16          // max ~16 MB in-flight write backpressure buffer
+	freeSpaceSafetyHeadroom = 32 * 1024 * 1024
+)
+
+type writeChunk struct {
+	segIdx int
+	offset int64
+	buf    []byte
+	n      int
+}
+
+var writeBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, writeCoalesceBytes)
+		return &b
+	},
+}
+
+func formatBytesGB(b uint64) string {
+	const gb = 1024 * 1024 * 1024
+	if b >= gb {
+		return fmt.Sprintf("%.2f GB", float64(b)/float64(gb))
+	}
+	const mb = 1024 * 1024
+	return fmt.Sprintf("%.1f MB", float64(b)/float64(mb))
+}
+
+func checkFreeDiskSpace(destDir string, requiredBytes int64) error {
+	if requiredBytes <= 0 {
+		return nil
+	}
+	free, err := getFreeDiskSpace(destDir)
+	if err != nil {
+		// If OS query fails on an unusual path, don't falsely block the download
+		return nil
+	}
+	need := uint64(requiredBytes) + freeSpaceSafetyHeadroom
+	if free < need {
+		return fmt.Errorf("INSUFFICIENT_DISK_SPACE: need %s free in %s, only %s available",
+			formatBytesGB(need), destDir, formatBytesGB(free))
+	}
+	return nil
 }
 
 var crTotalRe = regexp.MustCompile(`/(\d+)$`)
@@ -527,6 +575,41 @@ func runDirectDownloadWithOptions(
 	acceptRanges := probe.AcceptRanges || hasExistingMeta
 	useSegmented := acceptRanges && totalBytes >= 512*1024 && (connections > 1 || hasExistingMeta)
 
+	// Pre-flight free disk space check (accounting for already-downloaded bytes on resume)
+	if totalBytes > 0 {
+		var alreadyDownloaded int64
+		if hasExistingMeta {
+			for _, seg := range existingMeta.Segments {
+				alreadyDownloaded += seg.Downloaded
+			}
+		} else if !useSegmented {
+			if st, err := os.Stat(partPath); err == nil {
+				alreadyDownloaded = st.Size()
+			}
+		}
+		remainingNeed := totalBytes - alreadyDownloaded
+		if remainingNeed > 0 {
+			if err := checkFreeDiskSpace(task.DestinationDir, remainingNeed); err != nil {
+				callError(err)
+				return
+			}
+		}
+	}
+
+	// For fresh segmented downloads, prepare an NTFS sparse .mzpart file (0ms, zero-fill free).
+	// If the destination filesystem does not support sparse files (e.g. exFAT/FAT32),
+	// fall back safely to sequential single-stream instead of triggering a multi-GB zero-fill freeze.
+	if useSegmented && !hasExistingMeta {
+		isSparse, err := prepareSparsePartFile(partPath, totalBytes)
+		if err != nil {
+			callError(fmt.Errorf("DISK_ERROR: %v", err))
+			return
+		}
+		if !isSparse {
+			useSegmented = false
+		}
+	}
+
 	var downloaded atomic.Int64
 	var maxReported atomic.Int64
 	startTime := time.Now()
@@ -632,6 +715,7 @@ func runDirectDownloadWithOptions(
 			speedLimitKBps,
 			hasExistingMeta,
 			existingMeta,
+			deletePartialOnCancel,
 			&downloaded,
 			&lastBytes,
 			startTime,
@@ -686,6 +770,11 @@ func runDirectDownloadWithOptions(
 		if magicExt := detectMagicExtension(partPath); magicExt != "" {
 			finalPath = ensureUniqueFilePath(task.DestinationDir, filepath.Base(finalPath)+magicExt, task.OverwriteExisting)
 		}
+	}
+
+	// Clear sparse attribute on completed file before rename (non-fatal, instant on NTFS)
+	if useSegmented {
+		clearSparseAttribute(partPath)
 	}
 
 	// Finalize: rename .mzpart -> finalPath (retry briefly if Windows AV holds transient lock)
@@ -869,10 +958,12 @@ func runSingleStreamAdaptive(
 			reqCancel()
 			return fmt.Errorf("DISK_ERROR: %v", err)
 		}
+		bufWriter := bufio.NewWriterSize(outFile, writeCoalesceBytes)
 
-		buf := make([]byte, 64*1024)
+		buf := make([]byte, 128*1024)
 		var writtenThisReq int64
 		var readErr error
+		lastFlush := time.Now()
 		idleTimer := time.AfterFunc(opts.IdleReadTimeout, func() {
 			reqCancel()
 		})
@@ -880,6 +971,7 @@ func runSingleStreamAdaptive(
 		for {
 			if ctx.Err() != nil {
 				idleTimer.Stop()
+				_ = bufWriter.Flush()
 				outFile.Close()
 				resp.Body.Close()
 				reqCancel()
@@ -888,12 +980,22 @@ func runSingleStreamAdaptive(
 			idleTimer.Reset(opts.IdleReadTimeout)
 			n, rerr := resp.Body.Read(buf)
 			if n > 0 {
-				if _, werr := outFile.Write(buf[:n]); werr != nil {
+				if _, werr := bufWriter.Write(buf[:n]); werr != nil {
 					idleTimer.Stop()
 					outFile.Close()
 					resp.Body.Close()
 					reqCancel()
 					return fmt.Errorf("DISK_ERROR: %v", werr)
+				}
+				if time.Since(lastFlush) >= time.Second {
+					if ferr := bufWriter.Flush(); ferr != nil {
+						idleTimer.Stop()
+						outFile.Close()
+						resp.Body.Close()
+						reqCancel()
+						return fmt.Errorf("DISK_ERROR: %v", ferr)
+					}
+					lastFlush = time.Now()
 				}
 				writtenThisReq += int64(n)
 				curPos := existingSize + writtenThisReq
@@ -908,6 +1010,7 @@ func runSingleStreamAdaptive(
 					if expected > actual {
 						if !sleepCtx(ctx, time.Duration((expected-actual)*float64(time.Second))) {
 							idleTimer.Stop()
+							_ = bufWriter.Flush()
 							outFile.Close()
 							resp.Body.Close()
 							reqCancel()
@@ -925,6 +1028,12 @@ func runSingleStreamAdaptive(
 			}
 		}
 		idleTimer.Stop()
+		if ferr := bufWriter.Flush(); ferr != nil && readErr == nil {
+			outFile.Close()
+			resp.Body.Close()
+			reqCancel()
+			return fmt.Errorf("DISK_ERROR: %v", ferr)
+		}
 		outFile.Close()
 		resp.Body.Close()
 		reqCancel()
@@ -968,6 +1077,7 @@ func runSegmentedAdaptive(
 	speedLimitKBps int,
 	hasExistingMeta bool,
 	existingMeta DirectMeta,
+	deletePartialOnCancel *atomic.Bool,
 	downloaded *atomic.Int64,
 	lastBytes *int64,
 	startTime time.Time,
@@ -979,16 +1089,6 @@ func runSegmentedAdaptive(
 		meta = existingMeta
 		meta.URL = finalURL
 	} else {
-		f, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR, 0o644)
-		if err != nil {
-			return 0, fmt.Errorf("DISK_ERROR: %v", err)
-		}
-		if err := f.Truncate(totalBytes); err != nil {
-			f.Close()
-			return 0, fmt.Errorf("DISK_ERROR: %v", err)
-		}
-		f.Close()
-
 		numSegs := configuredConns
 		if numSegs < 1 {
 			numSegs = 1
@@ -1018,47 +1118,60 @@ func runSegmentedAdaptive(
 	}
 	downloaded.Store(initDown)
 	*lastBytes = initDown
+	if initDown > 0 {
+		reportProgress(0, "direct", true)
+	}
 
 	outFile, err := os.OpenFile(partPath, os.O_RDWR, 0o644)
 	if err != nil {
 		return 0, fmt.Errorf("DISK_ERROR: %v", err)
 	}
 	defer outFile.Close()
+	// Ensure sparse flag is active even on resumed files so high-offset writes never trigger NTFS VDL zero-fill
+	_ = setFileSparse(outFile, true)
 
 	var (
-		poolMu              sync.Mutex
-		targetConns         = initialTarget
-		activeWorkers       = 0
-		activeStreaming     = 0
-		reconnectingWorkers = 0
-		assigned            = map[int]bool{}
-		lastStepDown        time.Time
-		stableSince         = time.Now()
-		probeInterval       = opts.InitialProbeInterval
-		lastProbeAt         time.Time
-		connsStableLevel    = 0
-		connsStableSince    time.Time
-		maxSustainedConns   = 0
+		poolMu               sync.Mutex
+		targetConns          = initialTarget
+		activeWorkers        = 0
+		activeStreaming      = 0
+		reconnectingWorkers  = 0
+		assigned             = map[int]bool{}
+		draining             = map[int]bool{}
+		inFlight             = map[int]int64{} // bytes read/queued for segment not yet committed to seg.Downloaded
+		metaDirty            = true
+		lastStepDown         time.Time
+		stableSince          = time.Now()
+		probeInterval        = opts.InitialProbeInterval
+		lastProbeAt          time.Time
+		connsStableLevel     = 0
+		connsStableSince     time.Time
+		maxSustainedConns    = 0
 		maxObservedStreaming = 0
-		stallRounds         = 0
-		lastStallAdvance    time.Time
-		notFoundHits        = 0
-		fatalErr            error
-		currentURL          = finalURL
-		reprobedURL         = false
+		stallRounds          = 0
+		lastStallAdvance     time.Time
+		notFoundHits         = 0
+		fatalErr             error
+		currentURL           = finalURL
+		reprobedURL          = false
 	)
 
-	saveMeta := func() {
+	saveMeta := func(force bool) {
 		poolMu.Lock()
+		if !force && !metaDirty {
+			poolMu.Unlock()
+			return
+		}
 		meta.Connections = targetConns
 		raw, _ := json.Marshal(meta)
+		metaDirty = false
 		poolMu.Unlock()
 		tmp := metaPath + ".tmp"
 		if os.WriteFile(tmp, raw, 0o644) == nil {
 			_ = os.Rename(tmp, metaPath)
 		}
 	}
-	saveMeta()
+	saveMeta(true)
 
 	segCtx, cancelSegs := context.WithCancel(ctx)
 	defer cancelSegs()
@@ -1071,6 +1184,46 @@ func runSegmentedAdaptive(
 		}
 		poolMu.Unlock()
 	}
+
+	// Dedicated coalesced disk writer goroutine with bounded backpressure queue (max ~16 MB in-flight).
+	// Prevents 8-16 workers from issuing tiny random writes concurrently and thrashing the disk.
+	writeCh := make(chan writeChunk, writeQueueDepth)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for chunk := range writeCh {
+			discarding := deletePartialOnCancel != nil && deletePartialOnCancel.Load()
+			if !discarding {
+				poolMu.Lock()
+				hasFatal := fatalErr != nil
+				poolMu.Unlock()
+				if !hasFatal && chunk.n > 0 {
+					if _, werr := outFile.WriteAt(chunk.buf[:chunk.n], chunk.offset); werr != nil {
+						setFatal(fmt.Errorf("DISK_ERROR: %v", werr))
+					} else {
+						downloaded.Add(int64(chunk.n))
+						poolMu.Lock()
+						seg := &meta.Segments[chunk.segIdx]
+						seg.Downloaded += int64(chunk.n)
+						if inFlight[chunk.segIdx] >= int64(chunk.n) {
+							inFlight[chunk.segIdx] -= int64(chunk.n)
+						} else {
+							inFlight[chunk.segIdx] = 0
+						}
+						if seg.Start+seg.Downloaded > seg.End {
+							seg.Completed = true
+							delete(draining, chunk.segIdx)
+						}
+						metaDirty = true
+						stallRounds = 0
+						poolMu.Unlock()
+					}
+				}
+			}
+			b := chunk.buf
+			writeBufPool.Put(&b)
+		}
+	}()
 
 	allCompletedLocked := func() bool {
 		for _, s := range meta.Segments {
@@ -1099,22 +1252,25 @@ func runSegmentedAdaptive(
 		// 1. Prefer unassigned incomplete segment with smallest index
 		for i := range meta.Segments {
 			s := &meta.Segments[i]
-			if !s.Completed && !assigned[i] {
-				if s.Start+s.Downloaded > s.End {
-					s.Completed = true
+			if !s.Completed && !assigned[i] && !draining[i] {
+				if s.Start+s.Downloaded+inFlight[i] > s.End {
+					if s.Start+s.Downloaded > s.End {
+						s.Completed = true
+					}
 					continue
 				}
 				assigned[i] = true
 				return i, true
 			}
 		}
-		// 2. Work stealing: split largest active segment if remaining >= MinStealRemaining
+		// 2. Work stealing: split largest active segment strictly ahead of any in-flight buffered bytes
 		bestIdx := -1
 		var bestRem int64
 		for i := range meta.Segments {
 			s := &meta.Segments[i]
-			if !s.Completed {
-				r := s.End - (s.Start + s.Downloaded) + 1
+			if !s.Completed && !draining[i] {
+				curPos := s.Start + s.Downloaded + inFlight[i]
+				r := s.End - curPos + 1
 				if r > bestRem {
 					bestRem = r
 					bestIdx = i
@@ -1123,7 +1279,7 @@ func runSegmentedAdaptive(
 		}
 		if bestIdx >= 0 && bestRem >= opts.MinStealRemaining {
 			s := &meta.Segments[bestIdx]
-			curPos := s.Start + s.Downloaded
+			curPos := s.Start + s.Downloaded + inFlight[bestIdx]
 			mid := curPos + bestRem/2
 			if mid > curPos && mid <= s.End {
 				oldEnd := s.End
@@ -1136,6 +1292,7 @@ func runSegmentedAdaptive(
 					Downloaded: 0,
 					Completed:  false,
 				})
+				metaDirty = true
 				assigned[newIdx] = true
 				return newIdx, true
 			}
@@ -1146,14 +1303,14 @@ func runSegmentedAdaptive(
 	hasAvailableWorkLocked := func() bool {
 		for i := range meta.Segments {
 			s := &meta.Segments[i]
-			if !s.Completed && !assigned[i] && s.Start+s.Downloaded <= s.End {
+			if !s.Completed && !assigned[i] && !draining[i] && s.Start+s.Downloaded+inFlight[i] <= s.End {
 				return true
 			}
 		}
 		for i := range meta.Segments {
 			s := &meta.Segments[i]
-			if !s.Completed {
-				if s.End-(s.Start+s.Downloaded)+1 >= opts.MinStealRemaining {
+			if !s.Completed && !draining[i] {
+				if s.End-(s.Start+s.Downloaded+inFlight[i])+1 >= opts.MinStealRemaining {
 					return true
 				}
 			}
@@ -1197,7 +1354,7 @@ func runSegmentedAdaptive(
 					poolMu.Unlock()
 					return
 				}
-				curStart := meta.Segments[segIdx].Start + meta.Segments[segIdx].Downloaded
+				curStart := meta.Segments[segIdx].Start + meta.Segments[segIdx].Downloaded + inFlight[segIdx]
 				curEnd := meta.Segments[segIdx].End
 				reqURL := currentURL
 				poolMu.Unlock()
@@ -1345,6 +1502,67 @@ func runSegmentedAdaptive(
 					reqCancel()
 				})
 
+				// Coalesce small network reads into ~1 MB contiguous buffers before sending to disk writer
+				curBufPtr := writeBufPool.Get().(*[]byte)
+				pendingBuf := *curBufPtr
+				pendingLen := 0
+				pendingOffset := curStart
+				firstFlushed := false
+				lastFlush := time.Now()
+
+				flushPending := func(blocking bool) bool {
+					if pendingLen == 0 {
+						return true
+					}
+					chunk := writeChunk{
+						segIdx: segIdx,
+						offset: pendingOffset,
+						buf:    pendingBuf,
+						n:      pendingLen,
+					}
+					if blocking {
+						select {
+						case writeCh <- chunk:
+						case <-segCtx.Done():
+							// Release buffer & roll back inFlight for unsent bytes
+							poolMu.Lock()
+							if inFlight[segIdx] >= int64(pendingLen) {
+								inFlight[segIdx] -= int64(pendingLen)
+							} else {
+								inFlight[segIdx] = 0
+							}
+							poolMu.Unlock()
+							b := pendingBuf
+							writeBufPool.Put(&b)
+							pendingLen = 0
+							return false
+						}
+					} else {
+						select {
+						case writeCh <- chunk:
+						default:
+							poolMu.Lock()
+							if inFlight[segIdx] >= int64(pendingLen) {
+								inFlight[segIdx] -= int64(pendingLen)
+							} else {
+								inFlight[segIdx] = 0
+							}
+							poolMu.Unlock()
+							b := pendingBuf
+							writeBufPool.Put(&b)
+							pendingLen = 0
+							return false
+						}
+					}
+					nextPtr := writeBufPool.Get().(*[]byte)
+					pendingBuf = *nextPtr
+					pendingOffset = writeOffset
+					pendingLen = 0
+					firstFlushed = true
+					lastFlush = time.Now()
+					return true
+				}
+
 				for {
 					if segCtx.Err() != nil {
 						break
@@ -1364,19 +1582,42 @@ func runSegmentedAdaptive(
 						if int64(n) > maxWrite {
 							n = int(maxWrite)
 						}
-						if _, werr := outFile.WriteAt(buf[:n], writeOffset); werr != nil {
-							segErr = fmt.Errorf("DISK_ERROR: %v", werr)
+
+						// Copy into coalescing buffer, flushing when full or threshold reached
+						src := buf[:n]
+						for len(src) > 0 {
+							space := len(pendingBuf) - pendingLen
+							if space == 0 {
+								if !flushPending(true) {
+									break
+								}
+								space = len(pendingBuf)
+							}
+							cp := len(src)
+							if cp > space {
+								cp = space
+							}
+							copy(pendingBuf[pendingLen:pendingLen+cp], src[:cp])
+							pendingLen += cp
+							writeOffset += int64(cp)
+							bytesThisConn += int64(cp)
+							poolMu.Lock()
+							inFlight[segIdx] += int64(cp)
+							stallRounds = 0
+							poolMu.Unlock()
+							src = src[cp:]
+
+							if pendingLen >= len(pendingBuf) ||
+								(!firstFlushed && (pendingLen >= firstFlushBytes || time.Since(lastFlush) >= 200*time.Millisecond)) ||
+								(time.Since(lastFlush) >= 1200*time.Millisecond && pendingLen >= firstFlushBytes) {
+								if !flushPending(true) {
+									break
+								}
+							}
+						}
+						if segCtx.Err() != nil {
 							break
 						}
-						writeOffset += int64(n)
-						bytesThisConn += int64(n)
-						downloaded.Add(int64(n))
-
-						poolMu.Lock()
-						meta.Segments[segIdx].Downloaded += int64(n)
-						stallRounds = 0
-						segEnd = meta.Segments[segIdx].End
-						poolMu.Unlock()
 
 						if speedLimitKBps > 0 {
 							expected := float64(downloaded.Load()-initDown) / float64(speedLimitKBps*1024)
@@ -1399,6 +1640,13 @@ func runSegmentedAdaptive(
 						break
 					}
 				}
+				// Flush remaining buffered bytes before releasing buffer back to pool
+				if pendingLen > 0 {
+					flushPending(segCtx.Err() == nil)
+				}
+				b := pendingBuf
+				writeBufPool.Put(&b)
+
 				idleTimer.Stop()
 				resp.Body.Close()
 				reqCancel()
@@ -1406,9 +1654,13 @@ func runSegmentedAdaptive(
 				poolMu.Lock()
 				activeStreaming--
 				segEnd := meta.Segments[segIdx].End
-				completedSeg := writeOffset > segEnd
-				if completedSeg {
-					meta.Segments[segIdx].Completed = true
+				reachedEnd := writeOffset > segEnd
+				if reachedEnd {
+					if meta.Segments[segIdx].Start+meta.Segments[segIdx].Downloaded > segEnd {
+						meta.Segments[segIdx].Completed = true
+					} else {
+						draining[segIdx] = true
+					}
 				}
 				delete(assigned, segIdx)
 				poolMu.Unlock()
@@ -1420,7 +1672,7 @@ func runSegmentedAdaptive(
 					setFatal(segErr)
 					return
 				}
-				if completedSeg {
+				if reachedEnd {
 					continue
 				}
 				if segErr == nil {
@@ -1466,7 +1718,7 @@ func runSegmentedAdaptive(
 		case <-segCtx.Done():
 			goto done
 		case <-metaTicker.C:
-			saveMeta()
+			saveMeta(false)
 		case <-supTicker.C:
 			now := time.Now()
 			poolMu.Lock()
@@ -1532,7 +1784,9 @@ func runSegmentedAdaptive(
 
 done:
 	wg.Wait()
-	saveMeta()
+	close(writeCh)
+	<-writerDone
+	saveMeta(true)
 
 	if ctx.Err() != nil {
 		return 0, ctx.Err()

@@ -325,9 +325,12 @@ func TestDirectRetryAfterAndReconnectingStatus(t *testing.T) {
 }
 
 func TestDirectPauseResumeAndCancelMidRecovery(t *testing.T) {
-	payload, md5B64, wantSHA := makeTestPayload(2 * 1024 * 1024)
+	payload, md5B64, wantSHA := makeTestPayload(6 * 1024 * 1024)
 	var blockServer atomic.Bool
 	var bytesServed atomic.Int64
+
+	var pausePhaseActive atomic.Bool
+	pausePhaseActive.Store(true)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
@@ -339,8 +342,14 @@ func TestDirectPauseResumeAndCancelMidRecovery(t *testing.T) {
 			_, _ = w.Write([]byte("server busy"))
 			return
 		}
-		bytesServed.Add(1)
-		serveRangePayload(w, r, payload, md5B64, 6*time.Millisecond, &blockServer)
+		// In phase 1, deterministically trigger server outage after serving initial chunks
+		if pausePhaseActive.Load() && bytesServed.Add(1) > 4 {
+			blockServer.Store(true)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("server busy"))
+			return
+		}
+		serveRangePayload(w, r, payload, md5B64, 10*time.Millisecond, &blockServer)
 	}))
 	defer srv.Close()
 
@@ -365,7 +374,7 @@ func TestDirectPauseResumeAndCancelMidRecovery(t *testing.T) {
 		defer close(done1)
 		runDirectDownloadWithOptions(ctx1, task, 4, 0, delFlag1, fastTestOptions(nil), DirectCallbacks{
 			OnProgress: func(downloaded, total int64, speed float64, connections int, stage string) {
-				if downloaded > 256*1024 && !blockServer.Load() {
+				if downloaded > 128*1024 && !blockServer.Load() {
 					downBeforePause.Store(downloaded)
 					blockServer.Store(true)
 				}
@@ -392,6 +401,7 @@ func TestDirectPauseResumeAndCancelMidRecovery(t *testing.T) {
 	}
 
 	// Phase 2: Server recovers, Resume download -> must not go backwards and must complete intact
+	pausePhaseActive.Store(false)
 	blockServer.Store(false)
 	var outPath string
 	var gotErr error
@@ -647,4 +657,280 @@ func TestLiveProofPixeldrainAndPermissive(t *testing.T) {
 	t.Logf("GITHUB_COMPLETE: file=%s size=%d bytes elapsed=%.1fs avgSpeed=%.2f MB/s maxConns=%d",
 		filepath.Base(ghOutPath), ghOutBytes, ghElapsed, float64(ghOutBytes)/ghElapsed/(1024*1024), ghMaxConns)
 	_ = os.Remove(ghOutPath)
+}
+
+func TestSparsePreallocation32GBInstantNoZeroFill(t *testing.T) {
+	tmpDir := t.TempDir()
+	partPath := filepath.Join(tmpDir, "huge32gb.bin.mzpart")
+	const size32GB = int64(32) * 1024 * 1024 * 1024
+
+	start := time.Now()
+	isSparse, err := prepareSparsePartFile(partPath, size32GB)
+	if err != nil {
+		t.Fatalf("prepareSparsePartFile failed: %v", err)
+	}
+	if !isSparse {
+		t.Skip("temp volume does not support NTFS sparse files")
+	}
+
+	f, err := os.OpenFile(partPath, os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatalf("open sparse file: %v", err)
+	}
+	chunk := make([]byte, 1024*1024)
+	for i := range chunk {
+		chunk[i] = byte(i & 0xff)
+	}
+	// Write 1 MB at 28 GB offset (this previously froze Windows for minutes via NTFS VDL zero-fill!)
+	if _, err := f.WriteAt(chunk, int64(28)*1024*1024*1024); err != nil {
+		f.Close()
+		t.Fatalf("WriteAt 28GB failed: %v", err)
+	}
+	if _, err := f.WriteAt(chunk, 0); err != nil {
+		f.Close()
+		t.Fatalf("WriteAt 0 failed: %v", err)
+	}
+	f.Close()
+	elapsed := time.Since(start)
+
+	if elapsed > 2*time.Second {
+		t.Fatalf("32 GB sparse prep + 28 GB high-offset write took too long (%v) — possible zero-fill!", elapsed)
+	}
+	st, err := os.Stat(partPath)
+	if err != nil || st.Size() != size32GB {
+		t.Fatalf("expected logical size %d, got %v (%v)", size32GB, st, err)
+	}
+	t.Logf("SPARSE_32GB_OK: prepared 32 GB + wrote at 28 GB offset in %v (no zero-fill)", elapsed)
+}
+
+func TestInsufficientDiskSpaceFailsEarlyArabic(t *testing.T) {
+	const fake500TB = int64(500) * 1024 * 1024 * 1024 * 1024
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.FormatInt(fake500TB, 10))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	start := time.Now()
+	var gotErr error
+	runDirectDownloadWithOptions(context.Background(), DownloadTask{
+		ID:             "test-500tb",
+		URL:            srv.URL + "/huge500tb.iso",
+		Filename:       "huge500tb.iso",
+		Mode:           "direct",
+		DestinationDir: tmpDir,
+	}, 8, 0, &atomic.Bool{}, fastTestOptions(nil), DirectCallbacks{
+		OnError: func(err error) { gotErr = err },
+	})
+	elapsed := time.Since(start)
+	if gotErr == nil || !strings.Contains(gotErr.Error(), "INSUFFICIENT_DISK_SPACE") {
+		t.Fatalf("expected INSUFFICIENT_DISK_SPACE error, got: %v", gotErr)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected immediate failure, took %v", elapsed)
+	}
+	if _, err := os.Stat(filepath.Join(tmpDir, "huge500tb.iso.mzpart")); !os.IsNotExist(err) {
+		t.Fatalf("should NOT have created .mzpart when disk space is insufficient")
+	}
+	fe := mapToFriendlyError(gotErr.Error())
+	if fe.Code != "INSUFFICIENT_DISK_SPACE" || !strings.Contains(fe.MessageAr, "المساحة المتاحة") {
+		t.Fatalf("unexpected FriendlyError: %+v", fe)
+	}
+	t.Logf("FREE_SPACE_GUARD_OK: failed in %v with code=%s msgAr=%s", elapsed, fe.Code, fe.MessageAr)
+}
+
+// TestLargeFileProof21GB runs a real 21 GB download on D: with Pause, full restart, Resume to 100%,
+// and a second 21 GB Cancel mid-download when MZ_RUN_LARGE_PROOF=1.
+func TestLargeFileProof21GB(t *testing.T) {
+	if os.Getenv("MZ_RUN_LARGE_PROOF") != "1" {
+		t.Skip("set MZ_RUN_LARGE_PROOF=1 to run 21 GB real-disk proof")
+	}
+
+	const totalSize = int64(21) * 1024 * 1024 * 1024 // 21 GB (22,548,578,304 bytes)
+	// Reusable 1 MB deterministic pattern buffer (zero server disk I/O)
+	pattern := make([]byte, 1024*1024)
+	for i := range pattern {
+		pattern[i] = byte((i*13 + 7) & 0xff)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="test-21gb.bin"`)
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", strconv.FormatInt(totalSize, 10))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		rng := r.Header.Get("Range")
+		start := int64(0)
+		end := totalSize - 1
+		if strings.HasPrefix(rng, "bytes=") {
+			parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+			start, _ = strconv.ParseInt(parts[0], 10, 64)
+			if len(parts) == 2 && parts[1] != "" {
+				end, _ = strconv.ParseInt(parts[1], 10, 64)
+			}
+			if end >= totalSize {
+				end = totalSize - 1
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, totalSize))
+			w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+			w.WriteHeader(http.StatusPartialContent)
+		} else {
+			w.Header().Set("Content-Length", strconv.FormatInt(totalSize, 10))
+			w.WriteHeader(http.StatusOK)
+		}
+		rem := end - start + 1
+		for rem > 0 {
+			if r.Context().Err() != nil {
+				return
+			}
+			n := int64(len(pattern))
+			if rem < n {
+				n = rem
+			}
+			if _, err := w.Write(pattern[:n]); err != nil {
+				return
+			}
+			rem -= n
+		}
+	}))
+	defer srv.Close()
+
+	proofRoot := `D:\Antigravity\.tmp\proof-21gb`
+	_ = os.RemoveAll(proofRoot)
+	_ = os.MkdirAll(proofRoot, 0o755)
+	defer os.RemoveAll(proofRoot)
+
+	dataDir := filepath.Join(proofRoot, "data")
+	dlDir := filepath.Join(proofRoot, "downloads")
+
+	// === Phase 1: Start 21 GB download via DownloadManager, verify immediate progress, Pause mid-way ===
+	store1 := NewAppStore(dataDir, dlDir)
+	mgr1 := NewDownloadManager(RuntimePaths{DataDir: dataDir, DefaultDownloadsDir: dlDir}, store1)
+	task := mgr1.AddDownload(DownloadRequest{
+		URL:            srv.URL + "/test-21gb.bin",
+		Mode:           "direct",
+		Filename:       "test-21gb.bin",
+		DestinationDir: dlDir,
+	})
+
+	startWall := time.Now()
+	var firstMoveElapsed time.Duration
+	var bytesAtPause int64
+	for {
+		time.Sleep(150 * time.Millisecond)
+		cur, ok := store1.GetTask(task.ID)
+		if !ok {
+			t.Fatalf("task disappeared")
+		}
+		if cur.Status == "failed" {
+			t.Fatalf("21 GB task failed: %+v", cur.Error)
+		}
+		if firstMoveElapsed == 0 && cur.DownloadedBytes > 0 {
+			firstMoveElapsed = time.Since(startWall)
+			t.Logf("[21GB Phase1] FIRST_PROGRESS in %v: %.1f MB | conns=%d | speed=%.1f MB/s",
+				firstMoveElapsed, float64(cur.DownloadedBytes)/(1024*1024), cur.Connections, cur.SpeedBytesPerSec/(1024*1024))
+		}
+		if cur.DownloadedBytes >= 2*1024*1024*1024 { // Pause after 2 GB
+			pauseStart := time.Now()
+			mgr1.PauseTask(task.ID)
+			pauseLatency := time.Since(pauseStart)
+			time.Sleep(300 * time.Millisecond)
+			pausedTask, _ := store1.GetTask(task.ID)
+			bytesAtPause = pausedTask.DownloadedBytes
+			t.Logf("[21GB Phase1] PAUSED in %v at %.2f GB (%.1f%%) status=%s",
+				pauseLatency, float64(bytesAtPause)/(1024*1024*1024), pausedTask.Progress, pausedTask.Status)
+			if pauseLatency > 2*time.Second {
+				t.Fatalf("Pause took too long: %v", pauseLatency)
+			}
+			break
+		}
+		if time.Since(startWall) > 120*time.Second {
+			t.Fatalf("timed out waiting for 2 GB progress")
+		}
+	}
+	if firstMoveElapsed > 3*time.Second {
+		t.Fatalf("first progress took too long (%v) — possible startup freeze", firstMoveElapsed)
+	}
+
+	// === Phase 2: Simulate full app close & reopen from disk ===
+	store1 = nil
+	mgr1 = nil
+	store2 := NewAppStore(dataDir, dlDir)
+	mgr2 := NewDownloadManager(RuntimePaths{DataDir: dataDir, DefaultDownloadsDir: dlDir}, store2)
+	reloaded, ok := store2.GetTask(task.ID)
+	if !ok || reloaded.Status != "paused" {
+		t.Fatalf("expected paused task after restart, got ok=%v status=%s", ok, reloaded.Status)
+	}
+	t.Logf("[21GB Phase2] REOPENED after restart: status=%s downloaded=%.2f GB",
+		reloaded.Status, float64(reloaded.DownloadedBytes)/(1024*1024*1024))
+
+	// Resume and run to 100% completion
+	resumeStart := time.Now()
+	mgr2.ResumeTask(task.ID)
+	var lastLog time.Time
+	var minAfterResume int64 = -1
+	for {
+		time.Sleep(500 * time.Millisecond)
+		cur, _ := store2.GetTask(task.ID)
+		if cur.Status == "failed" {
+			t.Fatalf("21 GB resumed task failed: %+v", cur.Error)
+		}
+		if cur.DownloadedBytes > 0 && minAfterResume == -1 {
+			minAfterResume = cur.DownloadedBytes
+			if minAfterResume < bytesAtPause-32*1024*1024 {
+				t.Fatalf("progress went backwards on resume: %d < %d", minAfterResume, bytesAtPause)
+			}
+		}
+		if time.Since(lastLog) >= 5*time.Second {
+			lastLog = time.Now()
+			t.Logf("[21GB Resume t=%5.1fs] %.1f%% (%.2f / 21.00 GB) | conns=%d | cur=%.1f MB/s | avg=%.1f MB/s",
+				time.Since(resumeStart).Seconds(), cur.Progress, float64(cur.DownloadedBytes)/(1024*1024*1024),
+				cur.Connections, cur.SpeedBytesPerSec/(1024*1024), cur.AverageSpeedBytesPerSec/(1024*1024))
+		}
+		if cur.Status == "completed" {
+			st, err := os.Stat(cur.OutputPath)
+			if err != nil || st.Size() != totalSize {
+				t.Fatalf("final file verification failed: err=%v size=%d want=%d", err, st.Size(), totalSize)
+			}
+			t.Logf("[21GB COMPLETE] file=%s size=%d bytes (21.00 GB) resumeElapsed=%.1fs avgSpeed=%.1f MB/s",
+				filepath.Base(cur.OutputPath), st.Size(), time.Since(resumeStart).Seconds(), cur.AverageSpeedBytesPerSec/(1024*1024))
+			_ = os.Remove(cur.OutputPath)
+			break
+		}
+		if time.Since(resumeStart) > 10*time.Minute {
+			t.Fatalf("timed out waiting for 21 GB completion")
+		}
+	}
+
+	// === Phase 3: Start another 21 GB download and Cancel mid-way ===
+	task2 := mgr2.AddDownload(DownloadRequest{
+		URL:            srv.URL + "/test-21gb-cancel.bin",
+		Mode:           "direct",
+		Filename:       "test-21gb-cancel.bin",
+		DestinationDir: dlDir,
+	})
+	for i := 0; i < 40; i++ {
+		time.Sleep(100 * time.Millisecond)
+		cur, _ := store2.GetTask(task2.ID)
+		if cur.DownloadedBytes > 100*1024*1024 {
+			break
+		}
+	}
+	cancelStart := time.Now()
+	mgr2.CancelTask(task2.ID, true)
+	cancelLatency := time.Since(cancelStart)
+	time.Sleep(600 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(dlDir, "test-21gb-cancel.bin.mzpart")); !os.IsNotExist(err) {
+		t.Fatalf("expected cancelled 21 GB .mzpart to be deleted")
+	}
+	if _, err := os.Stat(filepath.Join(dlDir, "test-21gb-cancel.bin.mzmeta.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected cancelled 21 GB .mzmeta.json to be deleted")
+	}
+	t.Logf("[21GB CANCEL_OK] cancelled in %v and cleaned up partials", cancelLatency)
 }

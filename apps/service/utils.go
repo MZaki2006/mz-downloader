@@ -550,6 +550,17 @@ func mapToFriendlyError(raw string) *FriendlyError {
 			SuggestionEn:     "Click Retry to re-download and verify the file.",
 			TechnicalDetails: strings.TrimSpace(strings.TrimPrefix(raw, "INTEGRITY_MISMATCH:")),
 		}
+	case strings.Contains(lower, "insufficient_disk_space:"):
+		return &FriendlyError{
+			Code:             "INSUFFICIENT_DISK_SPACE",
+			TitleAr:          "لا توجد مساحة كافية على القرص",
+			TitleEn:          "Not Enough Free Disk Space",
+			MessageAr:        "المساحة المتاحة على القرص الوجهة لا تكفي لحفظ هذا الملف. حرّر مساحة إضافية أو اختر مجلد تحميل على قرص آخر.",
+			MessageEn:        "There is not enough free space on the destination drive for this file. Free up disk space or choose a download folder on another drive.",
+			SuggestionAr:     "حرّر مساحة كافية على القرص أو غيّر مجلد الحفظ ثم أعد المحاولة.",
+			SuggestionEn:     "Free up space on the drive or change the destination folder, then retry.",
+			TechnicalDetails: strings.TrimSpace(strings.TrimPrefix(raw, "INSUFFICIENT_DISK_SPACE:")),
+		}
 	case strings.Contains(lower, "disk_error:"):
 		return &FriendlyError{
 			Code:             "DISK_ERROR",
