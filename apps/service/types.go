@@ -233,6 +233,14 @@ type BrowserHistoryItem struct {
 	VisitedAt int64  `json:"visitedAt"`
 }
 
+type HostProfile struct {
+	Host             string  `json:"host"`
+	MaxStableConns   int     `json:"maxStableConns"`
+	ObservedSpeedBps float64 `json:"observedSpeedBps"`
+	LastUpdated      int64   `json:"lastUpdated"`
+	SampleCount      int     `json:"sampleCount"`
+}
+
 type RuntimePaths struct {
 	AppDir              string
 	UIExePath           string

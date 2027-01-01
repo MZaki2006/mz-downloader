@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MZ Downloader",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Download videos, audio, PDFs, and files directly with MZ Downloader desktop app (SnapTube + IDM style).",
   "permissions": [
     "contextMenus",

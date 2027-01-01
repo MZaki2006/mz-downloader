@@ -113,7 +113,8 @@ export default function DownloadWindow({ taskId }: Props) {
     );
   }
 
-  const isIndeterminate = task.status === 'downloading' && (!smooth.totalBytes || smooth.totalBytes <= 0);
+  const isReconnecting = task.status === 'downloading' && task.stage === 'reconnecting';
+  const isIndeterminate = task.status === 'downloading' && !isReconnecting && (!smooth.totalBytes || smooth.totalBytes <= 0);
   const pct = Math.max(0, Math.min(100, smooth.progress || 0));
   const qualityBadge =
     task.mode === 'audio'
@@ -122,6 +123,7 @@ export default function DownloadWindow({ taskId }: Props) {
 
   const getStageLabel = (): string => {
     if (task.status === 'downloading') {
+      if (task.stage === 'reconnecting') return t(lang, 'statusReconnecting');
       if (task.stage === 'video') return isAr ? 'جاري تحميل الفيديو' : 'Downloading Video';
       if (task.stage === 'audio') return isAr ? 'جاري تحميل الصوت' : 'Downloading Audio';
       return t(lang, 'statusDownloading');
@@ -146,7 +148,7 @@ export default function DownloadWindow({ taskId }: Props) {
   const progressCls =
     task.status === 'completed'
       ? 'completed'
-      : task.status === 'paused'
+      : task.status === 'paused' || isReconnecting
         ? 'paused'
         : task.status === 'failed'
           ? 'failed'
@@ -265,7 +267,7 @@ export default function DownloadWindow({ taskId }: Props) {
                     ? 'success'
                     : task.status === 'failed' || task.status === 'cancelled'
                       ? 'danger'
-                      : task.status === 'paused' || task.status === 'merging'
+                      : task.status === 'paused' || task.status === 'merging' || isReconnecting
                         ? 'warning'
                         : ''
                 }`}
@@ -347,7 +349,7 @@ export default function DownloadWindow({ taskId }: Props) {
           <div className="stat-card" style={{ padding: '8px 10px' }}>
             <div className="stat-label">{isAr ? 'الاتصالات' : 'Connections'}</div>
             <div style={{ fontSize: 13.5, fontWeight: 700 }}>
-              {task.connections || 1} {t(lang, 'connections')}
+              {task.connections ?? 0} {t(lang, 'connections')}
             </div>
           </div>
           <div className="stat-card" style={{ padding: '8px 10px' }}>

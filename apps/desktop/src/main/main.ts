@@ -733,6 +733,14 @@ function registerIpcHandlers(): void {
   ipcMain.handle('mz:update-ytdlp', async () => {
     return service.request('POST', '/ytdlp/update');
   });
+  ipcMain.handle('mz:get-host-profiles', async () => {
+    const res = await service.request('GET', '/host-profiles');
+    return res.profiles || [];
+  });
+  ipcMain.handle('mz:reset-host-profiles', async () => {
+    await service.request('POST', '/host-profiles/reset');
+    return true;
+  });
 
   ipcMain.handle('mz:get-runtime-info', () => {
     const cfg = service.getConfig();
@@ -743,7 +751,7 @@ function registerIpcHandlers(): void {
       binDir: clientPaths.binDir,
       apiPort: cfg.apiPort,
       apiToken: '',
-      version: app.getVersion() || '1.0.3',
+      version: app.getVersion() || '1.0.4',
     };
   });
 

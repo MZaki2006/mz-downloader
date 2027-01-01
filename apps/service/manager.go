@@ -473,7 +473,13 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 			elapsed = 1
 		}
 		if downloaded > 0 {
-			task.DownloadedBytes = downloaded
+			if task.Mode == "direct" {
+				if downloaded > task.DownloadedBytes {
+					task.DownloadedBytes = downloaded
+				}
+			} else {
+				task.DownloadedBytes = downloaded
+			}
 		}
 		if total > 0 {
 			task.TotalBytes = total
@@ -487,7 +493,11 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 			task.TotalBytes = task.DownloadedBytes
 			task.TotalIsApproximate = true
 		}
+		stageChanged := false
 		if stage != "" {
+			if task.Stage != stage {
+				stageChanged = true
+			}
 			task.Stage = stage
 			if stage == "merging" || stage == "converting" {
 				task.Status = "merging"
@@ -527,12 +537,12 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 		}
 		task.AverageSpeedBytesPerSec = float64(task.DownloadedBytes) / float64(elapsed)
 		task.ElapsedSeconds = elapsed
-		if conns > 0 {
+		if conns >= 0 {
 			task.Connections = conns
 		}
 
 		// Throttle SSE broadcasts to ~150ms (smooth for the eye, ~0% CPU); emit immediately on stage change
-		forceEmit := stage == "merging" || stage == "converting"
+		forceEmit := stageChanged || stage == "merging" || stage == "converting" || stage == "reconnecting"
 		if forceEmit || now.Sub(lastEmit) >= 150*time.Millisecond {
 			lastEmit = now
 			persist := forceEmit || now.Sub(lastPersist) >= 2*time.Second
@@ -663,9 +673,12 @@ func (m *DownloadManager) startTask(task DownloadTask) {
 
 	go func() {
 		if task.Mode == "direct" {
-			runDirectDownload(ctx, task, settings.ConnectionsPerFile, settings.SpeedLimitKBps, delFlag, DirectCallbacks{
-				OnProgress: func(downloaded, total int64, speed float64, connections int) {
-					updateProgress(downloaded, total, false, speed, 0, "direct", connections)
+			runDirectDownload(ctx, task, settings.ConnectionsPerFile, settings.SpeedLimitKBps, delFlag, m.store, DirectCallbacks{
+				OnProgress: func(downloaded, total int64, speed float64, connections int, stage string) {
+					if stage == "" {
+						stage = "direct"
+					}
+					updateProgress(downloaded, total, false, speed, 0, stage, connections)
 				},
 				OnComplete: onComplete,
 				OnError: func(err error) {

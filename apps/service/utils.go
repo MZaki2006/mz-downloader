@@ -506,7 +506,62 @@ func mapToFriendlyError(raw string) *FriendlyError {
 			SuggestionEn:     "Check your download folder or click Retry.",
 			TechnicalDetails: strings.TrimSpace(strings.TrimPrefix(raw, "OUTPUT_FILE_MISSING:")),
 		}
-	case strings.Contains(lower, "video unavailable") || strings.Contains(lower, "404") || strings.Contains(lower, "has been removed") || strings.Contains(lower, "this video is unavailable"):
+	case strings.Contains(lower, "rate_limited_exhausted:"):
+		return &FriendlyError{
+			Code:             "RATE_LIMITED_EXHAUSTED",
+			TitleAr:          "الخادم قيّد الاتصالات بشكل مستمر",
+			TitleEn:          "Server Continuously Rate-Limited Connections",
+			MessageAr:        "استمر الخادم في رفض أو تقييد الاتصالات (HTTP 429/403) حتى بعد تقليل عدد الاتصالات والمحاولة المتكررة.",
+			MessageEn:        "The server kept rejecting or throttling download connections even after reducing concurrency and retrying with backoff.",
+			SuggestionAr:     "انتظر دقيقة ثم اضغط إعادة المحاولة، أو قلّل عدد الاتصالات المتزامنة من الإعدادات.",
+			SuggestionEn:     "Wait a moment and click Retry, or reduce simultaneous downloads in Settings.",
+			TechnicalDetails: strings.TrimSpace(strings.TrimPrefix(raw, "RATE_LIMITED_EXHAUSTED:")),
+		}
+	case strings.Contains(lower, "link_expired:"):
+		return &FriendlyError{
+			Code:             "LINK_EXPIRED",
+			TitleAr:          "انتهت صلاحية الرابط أو تم رفض الوصول",
+			TitleEn:          "Link Expired or Access Refused",
+			MessageAr:        "انتهت صلاحية رابط التحميل المؤقت أو رفض الخادم الوصول للملف بالكامل بدون أي تقدم.",
+			MessageEn:        "The temporary download link expired or the server refused access with zero progress across retries.",
+			SuggestionAr:     "افتح صفحة التحميل الأصلية للحصول على رابط جديد ثم أعد المحاولة.",
+			SuggestionEn:     "Reopen the source page to obtain a fresh link and try again.",
+			TechnicalDetails: strings.TrimSpace(strings.TrimPrefix(raw, "LINK_EXPIRED:")),
+		}
+	case strings.Contains(lower, "network_exhausted:"):
+		return &FriendlyError{
+			Code:             "NETWORK_EXHAUSTED",
+			TitleAr:          "انقطع الاتصال بالخادم ولم يتم استعادته",
+			TitleEn:          "Connection Lost After Repeated Retries",
+			MessageAr:        "انقطع الاتصال بالخادم أو بالإنترنت ولم ينجح التحميل في تحقيق أي تقدم بعد جميع محاولات إعادة الاتصال.",
+			MessageEn:        "The connection to the server dropped and made zero progress through the full reconnect ladder.",
+			SuggestionAr:     "تحقق من اتصال الإنترنت ثم اضغط إعادة المحاولة للاستكمال من حيث توقف التحميل.",
+			SuggestionEn:     "Check your internet connection and click Retry to resume from where it stopped.",
+			TechnicalDetails: strings.TrimSpace(strings.TrimPrefix(raw, "NETWORK_EXHAUSTED:")),
+		}
+	case strings.Contains(lower, "integrity_mismatch:"):
+		return &FriendlyError{
+			Code:             "INTEGRITY_MISMATCH",
+			TitleAr:          "فشل التحقق من سلامة الملف المحمّل",
+			TitleEn:          "File Integrity Verification Failed",
+			MessageAr:        "اكتمل التحميل لكن حجم الملف أو بصمته (Checksum) لا تطابق ما أرسله الخادم، لذلك لم يُعتمد الملف كمكتمل.",
+			MessageEn:        "The download finished, but the file size or checksum did not match the server, so it was not marked completed.",
+			SuggestionAr:     "اضغط إعادة المحاولة لإعادة التحقق من الملف.",
+			SuggestionEn:     "Click Retry to re-download and verify the file.",
+			TechnicalDetails: strings.TrimSpace(strings.TrimPrefix(raw, "INTEGRITY_MISMATCH:")),
+		}
+	case strings.Contains(lower, "disk_error:"):
+		return &FriendlyError{
+			Code:             "DISK_ERROR",
+			TitleAr:          "تعذّر الحفظ على القرص",
+			TitleEn:          "Disk Write Error",
+			MessageAr:        "تعذّر كتابة بيانات الملف على القرص بسبب امتلاء المساحة أو قيود الصلاحيات على مجلد الحفظ.",
+			MessageEn:        "Could not write file data to disk due to insufficient free space or folder permissions.",
+			SuggestionAr:     "تحقق من المساحة المتاحة على القرص ومن صلاحيات مجلد التحميل ثم أعد المحاولة.",
+			SuggestionEn:     "Check available disk space and folder permissions, then click Retry.",
+			TechnicalDetails: strings.TrimSpace(strings.TrimPrefix(raw, "DISK_ERROR:")),
+		}
+	case strings.Contains(lower, "video unavailable") || strings.Contains(lower, "404") || strings.Contains(lower, "410") || strings.Contains(lower, "not_found:") || strings.Contains(lower, "has been removed") || strings.Contains(lower, "this video is unavailable"):
 		return &FriendlyError{
 			Code:             "NOT_FOUND",
 			TitleAr:          "الرابط غير متاح أو تم حذفه",

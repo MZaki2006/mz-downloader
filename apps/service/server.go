@@ -101,7 +101,7 @@ func startHTTPServer(mgr *DownloadManager) (*http.Server, error) {
 				"ok":                          true,
 				"app":                         "MZ Downloader",
 				"service":                     "mz-service",
-				"version":                     "1.0.3",
+				"version":                     "1.0.4",
 				"language":                    cur.Language,
 				"interceptBrowserDownloads":   cur.InterceptBrowserDownloads,
 				"pdfAutoDetect":               cur.PdfAutoDetect,
@@ -360,6 +360,13 @@ func startHTTPServer(mgr *DownloadManager) (*http.Server, error) {
 			updated := mgr.store.UpdateSettingsRaw(map[string]any{"interceptBrowserDownloads": body.Enabled})
 			mgr.Broadcast("settings-updated", updated)
 			writeJSON(w, 200, map[string]any{"ok": true, "interceptBrowserDownloads": updated.InterceptBrowserDownloads})
+
+		case r.Method == http.MethodGet && path == "/host-profiles":
+			writeJSON(w, 200, map[string]any{"ok": true, "profiles": mgr.store.GetAllHostProfiles()})
+
+		case r.Method == http.MethodPost && path == "/host-profiles/reset":
+			mgr.store.ResetHostProfiles()
+			writeJSON(w, 200, map[string]any{"ok": true, "profiles": []HostProfile{}})
 
 		case r.Method == http.MethodPost && path == "/search":
 			var body struct {

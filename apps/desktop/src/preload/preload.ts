@@ -49,6 +49,8 @@ contextBridge.exposeInMainWorld('mzApi', {
   openFolder: (targetPath: string) => ipcRenderer.invoke('mz:open-folder', targetPath),
   getYtdlpVersion: () => ipcRenderer.invoke('mz:get-ytdlp-version'),
   updateYtdlp: () => ipcRenderer.invoke('mz:update-ytdlp'),
+  getHostProfiles: () => ipcRenderer.invoke('mz:get-host-profiles'),
+  resetHostProfiles: () => ipcRenderer.invoke('mz:reset-host-profiles'),
   getRuntimeInfo: () => ipcRenderer.invoke('mz:get-runtime-info'),
   readClipboard: () => ipcRenderer.invoke('mz:read-clipboard'),
   writeClipboard: (text: string) => ipcRenderer.invoke('mz:write-clipboard', text),

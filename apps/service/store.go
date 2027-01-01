@@ -18,6 +18,7 @@ type AppStore struct {
 	searchHistoryPath  string
 	bookmarksPath      string
 	browserHistoryPath string
+	hostProfilesPath   string
 
 	settings       AppSettings
 	tasks          []DownloadTask
@@ -25,6 +26,7 @@ type AppStore struct {
 	searchHistory  []string
 	bookmarks      []BrowserBookmark
 	browserHistory []BrowserHistoryItem
+	hostProfiles   map[string]HostProfile
 }
 
 func NewAppStore(dataDir, defaultDownloadDir string) *AppStore {
@@ -37,6 +39,7 @@ func NewAppStore(dataDir, defaultDownloadDir string) *AppStore {
 		searchHistoryPath:  filepath.Join(dataDir, "search-history.json"),
 		bookmarksPath:      filepath.Join(dataDir, "browser-bookmarks.json"),
 		browserHistoryPath: filepath.Join(dataDir, "browser-history.json"),
+		hostProfilesPath:   filepath.Join(dataDir, "host-profiles.json"),
 	}
 	s.settings = s.loadSettings(defaultDownloadDir)
 	s.loadJSON(s.tasksPath, &s.tasks)
@@ -62,6 +65,10 @@ func NewAppStore(dataDir, defaultDownloadDir string) *AppStore {
 	s.loadJSON(s.browserHistoryPath, &s.browserHistory)
 	if s.browserHistory == nil {
 		s.browserHistory = []BrowserHistoryItem{}
+	}
+	s.loadJSON(s.hostProfilesPath, &s.hostProfiles)
+	if s.hostProfiles == nil {
+		s.hostProfiles = map[string]HostProfile{}
 	}
 
 	// Crash recovery & integrity cleanup:
@@ -482,5 +489,82 @@ func (s *AppStore) ClearBrowserHistory() {
 	s.mu.Lock()
 	s.browserHistory = []BrowserHistoryItem{}
 	_ = s.saveJSON(s.browserHistoryPath, s.browserHistory)
+	s.mu.Unlock()
+}
+
+func normalizeHostKey(host string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(host)), "www.")
+}
+
+func (s *AppStore) GetHostProfile(host string) (HostProfile, bool) {
+	key := normalizeHostKey(host)
+	if key == "" {
+		return HostProfile{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.hostProfiles[key]
+	return p, ok
+}
+
+func (s *AppStore) GetAllHostProfiles() []HostProfile {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]HostProfile, 0, len(s.hostProfiles))
+	for _, p := range s.hostProfiles {
+		out = append(out, p)
+	}
+	// Simple insertion sort by Host for deterministic order
+	for i := 1; i < len(out); i++ {
+		j := i
+		for j > 0 && out[j-1].Host > out[j].Host {
+			out[j-1], out[j] = out[j], out[j-1]
+			j--
+		}
+	}
+	return out
+}
+
+func (s *AppStore) UpdateHostProfile(host string, maxStableConns int, observedSpeedBps float64) {
+	key := normalizeHostKey(host)
+	if key == "" || maxStableConns <= 0 {
+		return
+	}
+	if maxStableConns > 16 {
+		maxStableConns = 16
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hostProfiles == nil {
+		s.hostProfiles = map[string]HostProfile{}
+	}
+	cur, exists := s.hostProfiles[key]
+	if !exists {
+		cur = HostProfile{
+			Host:             key,
+			MaxStableConns:   maxStableConns,
+			ObservedSpeedBps: observedSpeedBps,
+			SampleCount:      1,
+		}
+	} else {
+		cur.MaxStableConns = maxStableConns
+		if observedSpeedBps > 0 {
+			if cur.ObservedSpeedBps <= 0 {
+				cur.ObservedSpeedBps = observedSpeedBps
+			} else {
+				cur.ObservedSpeedBps = cur.ObservedSpeedBps*0.6 + observedSpeedBps*0.4
+			}
+		}
+		cur.SampleCount++
+	}
+	cur.LastUpdated = time.Now().UnixMilli()
+	s.hostProfiles[key] = cur
+	_ = s.saveJSON(s.hostProfilesPath, s.hostProfiles)
+}
+
+func (s *AppStore) ResetHostProfiles() {
+	s.mu.Lock()
+	s.hostProfiles = map[string]HostProfile{}
+	_ = s.saveJSON(s.hostProfilesPath, s.hostProfiles)
 	s.mu.Unlock()
 }

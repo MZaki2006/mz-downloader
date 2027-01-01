@@ -8,6 +8,7 @@ import type {
   DownloadTask,
   FriendlyError,
   HistoryEntry,
+  HostProfile,
   MediaAnalysisResult,
   SearchResultItem,
 } from '@mz/shared';
@@ -59,6 +60,8 @@ export interface MzApi {
   openFolder: (targetPath: string) => Promise<boolean>;
   getYtdlpVersion: () => Promise<string>;
   updateYtdlp: () => Promise<{ ok: boolean; output: string; version: string }>;
+  getHostProfiles: () => Promise<HostProfile[]>;
+  resetHostProfiles: () => Promise<boolean>;
   getRuntimeInfo: () => Promise<RuntimeInfo>;
   readClipboard: () => Promise<string>;
   writeClipboard: (text: string) => Promise<boolean>;

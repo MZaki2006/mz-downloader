@@ -146,7 +146,7 @@ export interface DownloadTask {
   outputPath?: string;
   tempPath?: string;
   status: DownloadStatus;
-  stage?: 'video' | 'audio' | 'merging' | 'converting' | 'direct';
+  stage?: 'video' | 'audio' | 'merging' | 'converting' | 'direct' | 'reconnecting';
   progress: number;          // 0..100
   downloadedBytes: number;
   totalBytes: number;
@@ -256,6 +256,14 @@ export interface DetectedBrowserMedia {
   sizeBytes?: number;
   isPageMedia?: boolean;
   detectedAt: number;
+}
+
+export interface HostProfile {
+  host: string;
+  maxStableConns: number;
+  observedSpeedBps: number;
+  lastUpdated: number;
+  sampleCount: number;
 }
 
 export interface AppSettings {

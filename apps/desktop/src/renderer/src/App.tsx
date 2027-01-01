@@ -48,6 +48,7 @@ import {
   DownloadTask,
   FriendlyError,
   HistoryEntry,
+  HostProfile,
   MediaAnalysisResult,
   formatBytes,
   formatDuration,
@@ -66,7 +67,8 @@ type DownloadFilter = 'all' | 'active' | 'queued' | 'completed' | 'failed';
 
 function SmoothProgressBlock({ task, lang }: { task: DownloadTask; lang: 'ar' | 'en' }) {
   const smooth = useSmoothProgress(task);
-  const isIndeterminate = task.status === 'downloading' && (!smooth.totalBytes || smooth.totalBytes <= 0);
+  const isReconnecting = task.status === 'downloading' && task.stage === 'reconnecting';
+  const isIndeterminate = task.status === 'downloading' && !isReconnecting && (!smooth.totalBytes || smooth.totalBytes <= 0);
   const pct = Math.max(0, Math.min(100, smooth.progress || 0));
 
   return (
@@ -76,7 +78,7 @@ function SmoothProgressBlock({ task, lang }: { task: DownloadTask; lang: 'ar' | 
           className={`progress-fill ${
             task.status === 'completed'
               ? 'completed'
-              : task.status === 'paused'
+              : task.status === 'paused' || isReconnecting
                 ? 'paused'
                 : task.status === 'failed'
                   ? 'failed'
@@ -100,7 +102,12 @@ function SmoothProgressBlock({ task, lang }: { task: DownloadTask; lang: 'ar' | 
             ? `${formatBytes(smooth.downloadedBytes)} / ${smooth.totalIsApproximate ? '~' : ''}${formatBytes(smooth.totalBytes)}`
             : formatBytes(smooth.downloadedBytes)}
         </span>
-        {task.status === 'downloading' && (
+        {task.status === 'downloading' && isReconnecting && (
+          <span style={{ color: '#fbbf24', fontWeight: 600 }}>
+            {t(lang, 'statusReconnecting')}
+          </span>
+        )}
+        {task.status === 'downloading' && !isReconnecting && (
           <>
             <span style={{ color: '#93c5fd', fontWeight: 600 }} dir="ltr">
               {formatSpeed(smooth.speedBytesPerSec)}
@@ -108,7 +115,7 @@ function SmoothProgressBlock({ task, lang }: { task: DownloadTask; lang: 'ar' | 
             <span>
               {t(lang, 'remaining')}: {formatDuration(smooth.etaSeconds)}
             </span>
-            {task.connections > 1 && (
+            {task.connections >= 1 && (
               <span>
                 {task.connections} {t(lang, 'connections')}
               </span>
@@ -168,6 +175,8 @@ export default function App() {
   const [ytdlpUpdateMsg, setYtdlpUpdateMsg] = useState('');
   const [savedToast, setSavedToast] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
+  const [hostProfiles, setHostProfiles] = useState<HostProfile[]>([]);
+  const [hostResetToast, setHostResetToast] = useState(false);
 
   const lang = settings?.language || 'ar';
   const dir = lang === 'ar' ? 'rtl' : 'ltr';
@@ -243,6 +252,12 @@ export default function App() {
       offMax();
     };
   }, []);
+
+  useEffect(() => {
+    if (nav === 'settings') {
+      window.mzApi.getHostProfiles().then(setHostProfiles).catch(() => {});
+    }
+  }, [nav]);
 
   // Recompute smoothly sliding top-nav indicator on tab or language change
   useEffect(() => {
@@ -454,6 +469,9 @@ export default function App() {
 
   const getStatusBadge = (task: DownloadTask) => {
     if (task.status === 'downloading') {
+      if (task.stage === 'reconnecting') {
+        return <span className="badge warning">{t(lang, 'statusReconnecting')}</span>;
+      }
       const lbl =
         task.stage === 'video'
           ? lang === 'ar'
@@ -1687,6 +1705,34 @@ export default function App() {
                   handleUpdateSettings({ speedLimitKBps: Math.max(0, Number(e.target.value) || 0) })
                 }
               />
+            </div>
+            <div className="form-row" style={{ borderTop: '1px solid var(--border)', paddingTop: 12, marginTop: 4 }}>
+              <div>
+                <div className="form-label">{t(lang, 'hostProfilesLabel')}</div>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+                  {hostProfiles.length === 0
+                    ? t(lang, 'hostProfilesEmpty')
+                    : hostProfiles
+                        .slice(0, 4)
+                        .map(
+                          (p) =>
+                            `${p.host}: ${p.maxStableConns} ${t(lang, 'connections')}${p.observedSpeedBps > 0 ? ` (${formatSpeed(p.observedSpeedBps)})` : ''}`
+                        )
+                        .join(' • ') + (hostProfiles.length > 4 ? ` (+${hostProfiles.length - 4})` : '')}
+                </div>
+              </div>
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={async () => {
+                  await window.mzApi.resetHostProfiles();
+                  setHostProfiles([]);
+                  setHostResetToast(true);
+                  setTimeout(() => setHostResetToast(false), 2000);
+                }}
+              >
+                <RefreshCw size={14} />
+                {hostResetToast ? t(lang, 'hostProfilesResetDone') : t(lang, 'resetHostProfilesBtn')}
+              </button>
             </div>
           </div>
 
